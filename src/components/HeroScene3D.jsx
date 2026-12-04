@@ -4,9 +4,7 @@ import { Float, PointMaterial, Points } from '@react-three/drei';
 import * as THREE from 'three';
 
 const FALLBACK_PORTRAIT = '/rajkumar-portrait.png';
-const PLANE_WIDTH = 2.45;
-const PLANE_HEIGHT = 3.45;
-const CURVE_DEPTH = 0.24;
+const TARGET_HEIGHT = 3.45;
 
 class WebGLErrorBoundary extends Component {
   constructor(props) {
@@ -26,45 +24,16 @@ class WebGLErrorBoundary extends Component {
   }
 }
 
-function createCurvedPlaneGeometry(width, height, widthSegments = 28, heightSegments = 16, curve = CURVE_DEPTH) {
-  const geometry = new THREE.PlaneGeometry(width, height, widthSegments, heightSegments);
-  const pos = geometry.attributes.position;
-  const halfW = width / 2;
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i);
-    const nx = x / halfW;
-    pos.setZ(i, curve * (1 - nx * nx));
-  }
-  pos.needsUpdate = true;
-  geometry.computeVertexNormals();
-  return geometry;
-}
-
-function applyCoverUV(texture, planeWidth, planeHeight, focusY = 0.34) {
-  const img = texture.image;
-  if (!img || !img.width || !img.height) return;
-  const planeAspect = planeWidth / planeHeight;
-  const imgAspect = img.width / img.height;
-
-  if (imgAspect > planeAspect) {
-    const repeatX = planeAspect / imgAspect;
-    texture.repeat.set(repeatX, 1);
-    texture.offset.set((1 - repeatX) * 0.5, 0);
-  } else {
-    const repeatY = imgAspect / planeAspect;
-    texture.repeat.set(1, repeatY);
-    texture.offset.set(0, (1 - repeatY) * (1 - focusY));
-  }
-  texture.needsUpdate = true;
-}
-
-function usePortraitTexture(photoUrl) {
+function usePortraitTexture(photoUrl, onStatusChange) {
   const [texture, setTexture] = useState(null);
+  const [aspect, setAspect] = useState(0.75);
   const textureRef = useRef(null);
   const { gl } = useThree();
 
   useEffect(() => {
     let active = true;
+    onStatusChange?.('loading');
+
     const loader = new THREE.TextureLoader();
     loader.setCrossOrigin('anonymous');
 
@@ -79,21 +48,37 @@ function usePortraitTexture(photoUrl) {
       tex.anisotropy = maxAniso;
       tex.wrapS = THREE.ClampToEdgeWrapping;
       tex.wrapT = THREE.ClampToEdgeWrapping;
-      applyCoverUV(tex, PLANE_WIDTH, PLANE_HEIGHT, 0.34);
+      tex.needsUpdate = true;
+
+      if (tex.image?.width && tex.image?.height) {
+        setAspect(tex.image.width / tex.image.height);
+      }
+
       const prev = textureRef.current;
       textureRef.current = tex;
       setTexture(tex);
+      onStatusChange?.('ready');
       if (prev && prev !== tex) prev.dispose();
     };
 
-    const primaryUrl = photoUrl || FALLBACK_PORTRAIT;
+    const primaryUrl = (photoUrl || '').trim() || FALLBACK_PORTRAIT;
     loader.load(
       primaryUrl,
       handleLoaded,
       undefined,
       () => {
-        if (primaryUrl !== FALLBACK_PORTRAIT && active) {
-          loader.load(FALLBACK_PORTRAIT, handleLoaded);
+        if (!active) return;
+        if (primaryUrl !== FALLBACK_PORTRAIT) {
+          loader.load(
+            FALLBACK_PORTRAIT,
+            handleLoaded,
+            undefined,
+            () => {
+              if (active) onStatusChange?.('error');
+            }
+          );
+        } else {
+          onStatusChange?.('error');
         }
       }
     );
@@ -101,7 +86,7 @@ function usePortraitTexture(photoUrl) {
     return () => {
       active = false;
     };
-  }, [photoUrl, gl]);
+  }, [photoUrl, gl, onStatusChange]);
 
   useEffect(() => {
     return () => {
@@ -112,27 +97,16 @@ function usePortraitTexture(photoUrl) {
     };
   }, []);
 
-  return texture;
+  return { texture, aspect };
 }
 
-function CurvedPortrait({ photoUrl, accentColor, pointerRef, scrollProgress, handoffRef }) {
+function CutoutPortrait({ photoUrl, pointerRef, scrollProgress, handoffRef, onStatusChange }) {
   const groupRef = useRef();
-  const texture = usePortraitTexture(photoUrl);
+  const { texture, aspect } = usePortraitTexture(photoUrl, onStatusChange);
 
-  const { frontGeo, backGeo, rimGeo } = useMemo(() => {
-    const front = createCurvedPlaneGeometry(PLANE_WIDTH, PLANE_HEIGHT, 28, 16, CURVE_DEPTH);
-    const back = createCurvedPlaneGeometry(PLANE_WIDTH + 0.08, PLANE_HEIGHT + 0.08, 28, 16, CURVE_DEPTH * 0.92);
-    const rim = new THREE.EdgesGeometry(back, 22);
-    return { frontGeo: front, backGeo: back, rimGeo: rim };
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      frontGeo.dispose();
-      backGeo.dispose();
-      rimGeo.dispose();
-    };
-  }, [frontGeo, backGeo, rimGeo]);
+  const planeWidth = useMemo(() => {
+    return THREE.MathUtils.clamp(TARGET_HEIGHT * aspect, 1.8, 3.6);
+  }, [aspect]);
 
   useFrame((state, delta) => {
     const group = groupRef.current;
@@ -143,37 +117,37 @@ function CurvedPortrait({ photoUrl, accentColor, pointerRef, scrollProgress, han
     const scroll = scrollProgress ? scrollProgress.get() : 0;
     const handoff = handoffRef.current;
 
-    const targetRotY = pointerRef.current.x * 0.24 + Math.sin(t * 0.45) * 0.03 + scroll * 0.22;
-    const targetRotX = -pointerRef.current.y * 0.16 + Math.cos(t * 0.38) * 0.02 - scroll * 0.14;
-    const targetPosX = pointerRef.current.x * 0.16;
-    const targetPosY = 0.04 + Math.sin(t * 0.7) * 0.05 - scroll * 0.45 - (1 - handoff) * 0.25;
-    const targetPosZ = (1 - handoff) * -1.4 - scroll * 0.9;
+    // Subtle mouse tilt and gentle parallax keeping the cutout centered
+    const targetRotY = pointerRef.current.x * 0.08 + Math.sin(t * 0.4) * 0.015;
+    const targetRotX = -pointerRef.current.y * 0.05 + Math.cos(t * 0.35) * 0.01;
+    const targetPosX = pointerRef.current.x * 0.1;
+    const targetPosY = -0.05 + Math.sin(t * 0.65) * 0.025 - scroll * 0.35 - (1 - handoff) * 0.2;
+    const targetPosZ = 0.25 + (1 - handoff) * -1.1 - scroll * 0.65;
 
-    const damp = 1 - Math.exp(-5.5 * dt);
+    const damp = 1 - Math.exp(-6 * dt);
     group.rotation.y = THREE.MathUtils.lerp(group.rotation.y, targetRotY, damp);
     group.rotation.x = THREE.MathUtils.lerp(group.rotation.x, targetRotX, damp);
     group.position.x = THREE.MathUtils.lerp(group.position.x, targetPosX, damp);
     group.position.y = THREE.MathUtils.lerp(group.position.y, targetPosY, damp);
     group.position.z = THREE.MathUtils.lerp(group.position.z, targetPosZ, damp);
 
-    const scale = 0.92 + handoff * 0.08;
+    const scale = 0.94 + handoff * 0.06;
     group.scale.setScalar(scale);
   });
 
+  if (!texture) return null;
+
   return (
-    <group ref={groupRef} position={[0, 0.04, 0]}>
-      <mesh geometry={backGeo} position={[0, 0, -0.045]}>
-        <meshStandardMaterial color="#121212" roughness={0.65} metalness={0.35} />
-      </mesh>
-      <lineSegments geometry={rimGeo} position={[0, 0, -0.04]}>
-        <lineBasicMaterial color={accentColor} transparent opacity={0.38} />
-      </lineSegments>
-      <mesh geometry={frontGeo}>
-        <meshStandardMaterial
+    <group ref={groupRef} position={[0, -0.05, 0.25]}>
+      <mesh>
+        <planeGeometry args={[planeWidth, TARGET_HEIGHT, 1, 1]} />
+        <meshBasicMaterial
+          key={texture.uuid}
           map={texture}
-          color={texture ? '#ffffff' : '#1b1b1b'}
-          roughness={0.55}
-          metalness={0.08}
+          transparent
+          alphaTest={0.08}
+          toneMapped={false}
+          side={THREE.DoubleSide}
         />
       </mesh>
     </group>
@@ -183,8 +157,8 @@ function CurvedPortrait({ photoUrl, accentColor, pointerRef, scrollProgress, han
 function CodeBrackets({ accentColor, position, scale = 1, pointerRef, scrollProgress }) {
   const groupRef = useRef();
 
-  const barGeo = useMemo(() => new THREE.BoxGeometry(0.055, 0.34, 0.055), []);
-  const slashGeo = useMemo(() => new THREE.BoxGeometry(0.05, 0.56, 0.055), []);
+  const barGeo = useMemo(() => new THREE.BoxGeometry(0.05, 0.32, 0.05), []);
+  const slashGeo = useMemo(() => new THREE.BoxGeometry(0.045, 0.52, 0.05), []);
 
   useEffect(() => {
     return () => {
@@ -203,41 +177,38 @@ function CodeBrackets({ accentColor, position, scale = 1, pointerRef, scrollProg
 
     g.rotation.y = THREE.MathUtils.lerp(
       g.rotation.y,
-      Math.sin(t * 0.55) * 0.25 + pointerRef.current.x * 0.35 + scroll * 0.8,
+      Math.sin(t * 0.5) * 0.2 + pointerRef.current.x * 0.25 + scroll * 0.6,
       damp
     );
     g.rotation.x = THREE.MathUtils.lerp(
       g.rotation.x,
-      Math.cos(t * 0.45) * 0.14 - pointerRef.current.y * 0.2,
+      Math.cos(t * 0.4) * 0.1 - pointerRef.current.y * 0.15,
       damp
     );
   });
 
   return (
-    <Float speed={1.5} rotationIntensity={0.25} floatIntensity={0.45}>
+    <Float speed={1.3} rotationIntensity={0.2} floatIntensity={0.35}>
       <group ref={groupRef} position={position} scale={scale}>
-        {/* Left bracket '<' */}
-        <group position={[-0.36, 0, 0]}>
-          <mesh geometry={barGeo} position={[0, 0.1, 0]} rotation={[0, 0, -0.68]}>
-            <meshStandardMaterial color={accentColor} emissive={accentColor} emissiveIntensity={0.25} roughness={0.3} metalness={0.6} />
+        <group position={[-0.34, 0, 0]}>
+          <mesh geometry={barGeo} position={[0, 0.095, 0]} rotation={[0, 0, -0.68]}>
+            <meshStandardMaterial color={accentColor} roughness={0.35} metalness={0.5} />
           </mesh>
-          <mesh geometry={barGeo} position={[0, -0.1, 0]} rotation={[0, 0, 0.68]}>
-            <meshStandardMaterial color={accentColor} emissive={accentColor} emissiveIntensity={0.25} roughness={0.3} metalness={0.6} />
+          <mesh geometry={barGeo} position={[0, -0.095, 0]} rotation={[0, 0, 0.68]}>
+            <meshStandardMaterial color={accentColor} roughness={0.35} metalness={0.5} />
           </mesh>
         </group>
 
-        {/* Center slash '/' */}
         <mesh geometry={slashGeo} rotation={[0, 0, -0.32]}>
           <meshStandardMaterial color="#ffffff" roughness={0.35} metalness={0.5} />
         </mesh>
 
-        {/* Right bracket '>' */}
-        <group position={[0.36, 0, 0]}>
-          <mesh geometry={barGeo} position={[0, 0.1, 0]} rotation={[0, 0, 0.68]}>
-            <meshStandardMaterial color={accentColor} emissive={accentColor} emissiveIntensity={0.25} roughness={0.3} metalness={0.6} />
+        <group position={[0.34, 0, 0]}>
+          <mesh geometry={barGeo} position={[0, 0.095, 0]} rotation={[0, 0, 0.68]}>
+            <meshStandardMaterial color={accentColor} roughness={0.35} metalness={0.5} />
           </mesh>
-          <mesh geometry={barGeo} position={[0, -0.1, 0]} rotation={[0, 0, -0.68]}>
-            <meshStandardMaterial color={accentColor} emissive={accentColor} emissiveIntensity={0.25} roughness={0.3} metalness={0.6} />
+          <mesh geometry={barGeo} position={[0, -0.095, 0]} rotation={[0, 0, -0.68]}>
+            <meshStandardMaterial color={accentColor} roughness={0.35} metalness={0.5} />
           </mesh>
         </group>
       </group>
@@ -245,73 +216,36 @@ function CodeBrackets({ accentColor, position, scale = 1, pointerRef, scrollProg
   );
 }
 
-function OrbitingGeometry({ accentColor, pointerRef, scrollProgress }) {
-  const torusOneRef = useRef();
-  const torusTwoRef = useRef();
+function PeripheralGeometry({ accentColor, scrollProgress }) {
   const icoOneRef = useRef();
   const icoTwoRef = useRef();
-  const icoThreeRef = useRef();
 
-  useFrame((state, delta) => {
+  useFrame((state) => {
     const t = state.clock.elapsedTime;
-    const dt = Math.min(delta, 0.05);
     const scroll = scrollProgress ? scrollProgress.get() : 0;
-    const px = pointerRef.current.x;
-    const py = pointerRef.current.y;
-    const damp = 1 - Math.exp(-3.5 * dt);
 
-    if (torusOneRef.current) {
-      torusOneRef.current.rotation.z = t * 0.12 + scroll * 0.7;
-      torusOneRef.current.rotation.x = THREE.MathUtils.lerp(torusOneRef.current.rotation.x, 1.15 - py * 0.25, damp);
-      torusOneRef.current.rotation.y = THREE.MathUtils.lerp(torusOneRef.current.rotation.y, -0.35 + px * 0.25, damp);
-    }
-    if (torusTwoRef.current) {
-      torusTwoRef.current.rotation.z = -t * 0.09 - scroll * 0.6;
-      torusTwoRef.current.rotation.x = THREE.MathUtils.lerp(torusTwoRef.current.rotation.x, 0.75 + py * 0.2, damp);
-      torusTwoRef.current.rotation.y = THREE.MathUtils.lerp(torusTwoRef.current.rotation.y, 0.65 - px * 0.2, damp);
-    }
     if (icoOneRef.current) {
-      icoOneRef.current.rotation.x = t * 0.22 + scroll * 1.1;
-      icoOneRef.current.rotation.y = t * 0.3;
-      icoOneRef.current.position.y = 1.25 + Math.sin(t * 0.8) * 0.12 + scroll * 0.8;
+      icoOneRef.current.rotation.x = t * 0.18 + scroll * 0.9;
+      icoOneRef.current.rotation.y = t * 0.24;
+      icoOneRef.current.position.y = 1.35 + Math.sin(t * 0.7) * 0.1 + scroll * 0.6;
     }
     if (icoTwoRef.current) {
-      icoTwoRef.current.rotation.x = -t * 0.25;
-      icoTwoRef.current.rotation.y = t * 0.18 - scroll * 0.9;
-      icoTwoRef.current.position.y = -1.35 + Math.cos(t * 0.7) * 0.12 - scroll * 0.6;
-    }
-    if (icoThreeRef.current) {
-      icoThreeRef.current.rotation.y = t * 0.26;
-      icoThreeRef.current.rotation.z = t * 0.19;
+      icoTwoRef.current.rotation.x = -t * 0.2;
+      icoTwoRef.current.rotation.y = t * 0.16 - scroll * 0.7;
+      icoTwoRef.current.position.y = -1.25 + Math.cos(t * 0.65) * 0.1 - scroll * 0.5;
     }
   });
 
   return (
     <group>
-      {/* Torus Rings */}
-      <mesh ref={torusOneRef} position={[0, 0.05, -0.45]}>
-        <torusGeometry args={[2.28, 0.012, 12, 64]} />
-        <meshStandardMaterial color={accentColor} transparent opacity={0.42} roughness={0.3} metalness={0.7} />
-      </mesh>
-      <mesh ref={torusTwoRef} position={[0, 0.05, -0.65]}>
-        <torusGeometry args={[2.68, 0.01, 10, 64]} />
-        <meshStandardMaterial color="#ffffff" transparent opacity={0.22} roughness={0.4} metalness={0.5} />
+      <mesh ref={icoOneRef} position={[-3.15, 1.35, -1.4]}>
+        <icosahedronGeometry args={[0.34, 0]} />
+        <meshStandardMaterial color={accentColor} wireframe transparent opacity={0.45} />
       </mesh>
 
-      {/* Low-poly / wireframe Icosahedrons */}
-      <mesh ref={icoOneRef} position={[-2.75, 1.25, -0.8]}>
-        <icosahedronGeometry args={[0.38, 0]} />
-        <meshStandardMaterial color={accentColor} wireframe transparent opacity={0.6} />
-      </mesh>
-
-      <mesh ref={icoTwoRef} position={[2.85, -1.35, -0.6]}>
-        <icosahedronGeometry args={[0.46, 0]} />
-        <meshStandardMaterial color="#ffffff" wireframe transparent opacity={0.28} />
-      </mesh>
-
-      <mesh ref={icoThreeRef} position={[2.55, 1.55, -1.5]}>
-        <icosahedronGeometry args={[0.26, 0]} />
-        <meshStandardMaterial color={accentColor} roughness={0.35} metalness={0.75} flatShading />
+      <mesh ref={icoTwoRef} position={[3.25, -1.25, -1.3]}>
+        <icosahedronGeometry args={[0.4, 0]} />
+        <meshStandardMaterial color="#ffffff" wireframe transparent opacity={0.22} />
       </mesh>
     </group>
   );
@@ -321,13 +255,13 @@ function ParticleField({ accentColor, scrollProgress }) {
   const pointsRef = useRef();
 
   const positions = useMemo(() => {
-    const count = 140;
+    const count = 110;
     const arr = new Float32Array(count * 3);
     for (let i = 0; i < count; i++) {
       const i3 = i * 3;
       arr[i3] = (Math.random() - 0.5) * 11;
       arr[i3 + 1] = (Math.random() - 0.5) * 7.5;
-      arr[i3 + 2] = (Math.random() - 0.5) * 4.5 - 1.2;
+      arr[i3 + 2] = (Math.random() - 0.5) * 3.5 - 1.8;
     }
     return arr;
   }, []);
@@ -336,8 +270,8 @@ function ParticleField({ accentColor, scrollProgress }) {
     if (!pointsRef.current) return;
     const t = state.clock.elapsedTime;
     const scroll = scrollProgress ? scrollProgress.get() : 0;
-    pointsRef.current.rotation.y = t * 0.025 + scroll * 0.35;
-    pointsRef.current.rotation.x = Math.sin(t * 0.08) * 0.05 - scroll * 0.15;
+    pointsRef.current.rotation.y = t * 0.02 + scroll * 0.3;
+    pointsRef.current.rotation.x = Math.sin(t * 0.07) * 0.04 - scroll * 0.12;
   });
 
   return (
@@ -345,74 +279,67 @@ function ParticleField({ accentColor, scrollProgress }) {
       <PointMaterial
         transparent
         color={accentColor}
-        size={0.036}
+        size={0.032}
         sizeAttenuation
         depthWrite={false}
-        opacity={0.55}
+        opacity={0.45}
       />
     </Points>
   );
 }
 
-function SceneContent({ photoUrl, accentColor, scrollProgress, loaderDone, pointerRef }) {
+function SceneContent({ photoUrl, accentColor, scrollProgress, loaderDone, pointerRef, onStatusChange }) {
   const { camera } = useThree();
   const handoffRef = useRef(loaderDone ? 1 : 0);
 
   useFrame((_, delta) => {
     const dt = Math.min(delta, 0.05);
     const targetHandoff = loaderDone ? 1 : 0;
-    handoffRef.current = THREE.MathUtils.lerp(handoffRef.current, targetHandoff, 1 - Math.exp(-3.8 * dt));
+    handoffRef.current = THREE.MathUtils.lerp(handoffRef.current, targetHandoff, 1 - Math.exp(-4 * dt));
 
     const scroll = scrollProgress ? scrollProgress.get() : 0;
-    const targetCamX = pointerRef.current.x * 0.28;
-    const targetCamY = -pointerRef.current.y * 0.18 + scroll * 0.9;
-    const targetCamZ = 6.2 - handoffRef.current * 0.35 + scroll * 1.45;
+    const targetCamX = pointerRef.current.x * 0.14;
+    const targetCamY = -pointerRef.current.y * 0.09 + scroll * 0.7;
+    const targetCamZ = 6.2 - handoffRef.current * 0.3 + scroll * 1.25;
 
     const damp = 1 - Math.exp(-4.5 * dt);
     camera.position.x = THREE.MathUtils.lerp(camera.position.x, targetCamX, damp);
     camera.position.y = THREE.MathUtils.lerp(camera.position.y, targetCamY, damp);
     camera.position.z = THREE.MathUtils.lerp(camera.position.z, targetCamZ, damp);
-    camera.lookAt(0, -scroll * 0.25, 0);
+    camera.lookAt(0, -scroll * 0.2, 0);
   });
 
   return (
     <>
       <ambientLight intensity={0.85} />
-      <hemisphereLight args={['#ffffff', '#141414', 0.65]} />
-      <directionalLight position={[3, 4, 5]} intensity={1.15} color="#ffffff" />
-      <pointLight position={[-3.5, 2, 2.5]} intensity={1.8} color={accentColor} distance={10} />
-      <pointLight position={[3.2, -2, 2]} intensity={0.9} color="#ffffff" distance={9} />
+      <directionalLight position={[3, 4, 5]} intensity={1.0} color="#ffffff" />
+      <pointLight position={[-3.5, 2, 2.5]} intensity={1.3} color={accentColor} distance={10} />
 
-      <CurvedPortrait
+      <CutoutPortrait
         photoUrl={photoUrl}
-        accentColor={accentColor}
         pointerRef={pointerRef}
         scrollProgress={scrollProgress}
         handoffRef={handoffRef}
+        onStatusChange={onStatusChange}
       />
 
       <CodeBrackets
         accentColor={accentColor}
-        position={[2.05, 1.05, 0.35]}
-        scale={0.72}
+        position={[2.75, 1.15, -0.8]}
+        scale={0.62}
         pointerRef={pointerRef}
         scrollProgress={scrollProgress}
       />
 
       <CodeBrackets
         accentColor="#ffffff"
-        position={[-2.15, 1.05, -0.45]}
-        scale={0.48}
+        position={[-2.8, 1.05, -1.0]}
+        scale={0.44}
         pointerRef={pointerRef}
         scrollProgress={scrollProgress}
       />
 
-      <OrbitingGeometry
-        accentColor={accentColor}
-        pointerRef={pointerRef}
-        scrollProgress={scrollProgress}
-      />
-
+      <PeripheralGeometry accentColor={accentColor} scrollProgress={scrollProgress} />
       <ParticleField accentColor={accentColor} scrollProgress={scrollProgress} />
     </>
   );
@@ -427,6 +354,7 @@ export default function HeroScene3D({
   fallback,
 }) {
   const pointerRef = useRef({ x: 0, y: 0 });
+  const [textureStatus, setTextureStatus] = useState('loading');
   const [pageVisible, setPageVisible] = useState(
     typeof document === 'undefined' ? true : !document.hidden
   );
@@ -460,17 +388,32 @@ export default function HeroScene3D({
     };
   }, []);
 
+  if (textureStatus === 'error') {
+    return fallback;
+  }
+
   const active = isInView && pageVisible;
 
   return (
     <WebGLErrorBoundary fallback={fallback}>
       <div className="hero-3d-stage" aria-hidden="true">
+        {textureStatus === 'loading' && <div className="portrait-loading-shimmer" />}
         <Canvas
           dpr={[1, 1.5]}
           camera={{ position: [0, 0, 6.2], fov: 40, near: 0.1, far: 40 }}
           frameloop={active ? 'always' : 'never'}
           gl={{ antialias: true, alpha: true, powerPreference: 'high-performance' }}
           shadows={false}
+          onCreated={({ gl }) => {
+            gl.domElement.addEventListener(
+              'webglcontextlost',
+              (e) => {
+                e.preventDefault();
+                setTextureStatus('error');
+              },
+              false
+            );
+          }}
         >
           <SceneContent
             photoUrl={photoUrl}
@@ -478,6 +421,7 @@ export default function HeroScene3D({
             scrollProgress={scrollProgress}
             loaderDone={loaderDone}
             pointerRef={pointerRef}
+            onStatusChange={setTextureStatus}
           />
         </Canvas>
       </div>

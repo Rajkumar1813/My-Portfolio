@@ -7,10 +7,12 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  onSnapshot,
   setDoc,
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
+import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import {
   AlertTriangle,
   ArrowDown,
@@ -22,8 +24,10 @@ import {
   Edit3,
   Eye,
   EyeOff,
+  FileText,
   FolderKanban,
   Globe,
+  Image as ImageIcon,
   LayoutDashboard,
   Loader2,
   LogOut,
@@ -43,12 +47,15 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { auth, db, firebaseReady } from '../lib/firebase';
+import { auth, db, storage, firebaseReady } from '../lib/firebase';
+import BrandMark from '../components/BrandMark';
 import {
   applyThemeVariables,
   broadcastContentUpdate,
+  DEFAULT_BRANDING,
   DEFAULT_CONTENT,
   DEFAULT_PROFILE,
+  DEFAULT_RESUME,
   DEFAULT_THEME,
   normalizeExternalUrl,
   useSiteContent,
@@ -82,6 +89,17 @@ const EMPTY_SERVICE = {
 };
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_BRANDING_BYTES = 2 * 1024 * 1024;
+const MAX_RESUME_BYTES = 5 * 1024 * 1024;
+const RESUME_STORAGE_PATH = 'portfolio/resume/resume.pdf';
+const LOGO_MIME_TYPES = new Set(['image/png', 'image/svg+xml', 'image/webp']);
+const FAVICON_MIME_TYPES = new Set([
+  'image/png',
+  'image/svg+xml',
+  'image/webp',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+]);
 
 function mapFirebaseError(err, fallback = 'Something went wrong. Please try again.') {
   const code = err?.code || '';
@@ -104,6 +122,12 @@ function mapFirebaseError(err, fallback = 'Something went wrong. Please try agai
     case 'unavailable':
     case 'firestore/unavailable':
       return 'Firebase is temporarily unreachable. Check your connection and retry.';
+    case 'storage/unauthorized':
+      return 'Upload blocked by Firebase Storage rules. Deploy storage.rules and confirm you are signed in as an active admin.';
+    case 'storage/canceled':
+      return 'Branding upload was canceled.';
+    case 'storage/retry-limit-exceeded':
+      return 'Upload timed out due to a slow or unstable network. Please try again.';
     default:
       return err?.message && !err.message.includes('Firebase:') ? err.message : fallback;
   }
@@ -219,6 +243,112 @@ async function uploadImageWithProgress(folder, file, onProgress) {
   });
 }
 
+function uploadBrandingToStorage(kind, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    if (!file) {
+      reject(new Error('Please select a file first.'));
+      return;
+    }
+    if (!storage) {
+      reject(new Error('Firebase Storage is not configured in .env.'));
+      return;
+    }
+
+    const allowedTypes = kind === 'favicon' ? FAVICON_MIME_TYPES : LOGO_MIME_TYPES;
+    if (!allowedTypes.has(file.type)) {
+      reject(
+        new Error(
+          kind === 'favicon'
+            ? 'Favicon must be a PNG, SVG, WebP, or ICO file.'
+            : 'Logo must be a PNG, SVG, or WebP file.'
+        )
+      );
+      return;
+    }
+
+    if (file.size > MAX_BRANDING_BYTES) {
+      reject(new Error('File is too large. Maximum allowed size is 2 MB.'));
+      return;
+    }
+
+    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const storageRef = ref(storage, `portfolio/branding/${kind}-${Date.now()}-${safeName}`);
+    const task = uploadBytesResumable(storageRef, file, { contentType: file.type });
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (snapshot.totalBytes > 0) {
+          onProgress(Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
+        }
+      },
+      (err) => reject(err),
+      async () => {
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          resolve(url);
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+function appendCacheBuster(url, stamp) {
+  if (!url) return '';
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}v=${stamp}`;
+}
+
+function uploadResumeToStorage(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    if (!file) {
+      reject(new Error('Please select a PDF file first.'));
+      return;
+    }
+    if (!storage) {
+      reject(new Error('Firebase Storage is not configured in .env.'));
+      return;
+    }
+
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (!isPdf) {
+      reject(new Error('Only PDF files (.pdf) are allowed for your resume.'));
+      return;
+    }
+
+    if (file.size > MAX_RESUME_BYTES) {
+      reject(new Error('Resume PDF must be 5 MB or smaller.'));
+      return;
+    }
+
+    const storageRef = ref(storage, RESUME_STORAGE_PATH);
+    const task = uploadBytesResumable(storageRef, file, {
+      contentType: 'application/pdf',
+      contentDisposition: `inline; filename="${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}"`,
+    });
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (snapshot.totalBytes > 0) {
+          onProgress(Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
+        }
+      },
+      (err) => reject(err),
+      async () => {
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          resolve(url);
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
 function SaveBadge({ state }) {
   if (!state || state === 'idle') return null;
   if (state === 'saving') {
@@ -318,15 +448,24 @@ export default function Admin() {
   const [savedProfile, setSavedProfile] = useState(DEFAULT_PROFILE);
   const [savedTheme, setSavedTheme] = useState(DEFAULT_THEME);
   const [savedContent, setSavedContent] = useState(DEFAULT_CONTENT);
+  const [savedBranding, setSavedBranding] = useState(DEFAULT_BRANDING);
+  const [savedContactEmail, setSavedContactEmail] = useState('');
+  const [messages, setMessages] = useState([]);
 
   const [projectDraft, setProjectDraft] = useState(EMPTY_PROJECT);
   const [projectErrors, setProjectErrors] = useState({});
   const [projectUploadPct, setProjectUploadPct] = useState(null);
   const [dragProjectId, setDragProjectId] = useState(null);
 
-  const [newSkill, setNewSkill] = useState({ name: '', icon: '', level: '' });
+  const [newSkill, setNewSkill] = useState({ name: '', tag: '', icon: '', level: '', description: '' });
   const [editingSkillId, setEditingSkillId] = useState('');
-  const [editingSkillDraft, setEditingSkillDraft] = useState({ name: '', icon: '', level: '' });
+  const [editingSkillDraft, setEditingSkillDraft] = useState({
+    name: '',
+    tag: '',
+    icon: '',
+    level: '',
+    description: '',
+  });
   const [dragSkillId, setDragSkillId] = useState(null);
 
   const [expDraft, setExpDraft] = useState(EMPTY_EXPERIENCE);
@@ -343,6 +482,10 @@ export default function Admin() {
   const [messageFilter, setMessageFilter] = useState('all');
   const [photoUploadPct, setPhotoUploadPct] = useState(null);
   const [photoPreviewError, setPhotoPreviewError] = useState(false);
+  const [extraRoleDraft, setExtraRoleDraft] = useState('');
+  const [logoUploadPct, setLogoUploadPct] = useState(null);
+  const [faviconUploadPct, setFaviconUploadPct] = useState(null);
+  const [resumeUploadPct, setResumeUploadPct] = useState(null);
 
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewVersion, setPreviewVersion] = useState(() => Date.now());
@@ -355,6 +498,8 @@ export default function Admin() {
     services: 'idle',
     projects: 'idle',
     contact: 'idle',
+    branding: 'idle',
+    resume: 'idle',
     seo: 'idle',
     theme: 'idle',
   });
@@ -372,6 +517,12 @@ export default function Admin() {
     setTheme,
     content,
     setContent,
+    branding,
+    setBranding,
+    resume,
+    setResume,
+    contactEmail,
+    setContactEmail,
     projects,
     setProjects,
     skills,
@@ -380,15 +531,12 @@ export default function Admin() {
     setExperience,
     services,
     setServices,
-    messages,
-    setMessages,
     existsFlags,
     loading: loadingData,
     error: loadErrorRaw,
     reload,
   } = useSiteContent({
     includeHidden: true,
-    includeMessages: true,
     enabled: allowed,
     applySeo: false,
   });
@@ -436,6 +584,8 @@ export default function Admin() {
     setSavedProfile(profile);
     setSavedTheme(theme);
     setSavedContent(content);
+    setSavedBranding(branding);
+    setSavedContactEmail(contactEmail);
 
     if (!initializedRef.current) {
       initializedRef.current = true;
@@ -443,12 +593,42 @@ export default function Admin() {
       if (!existsFlags.profile) writes.push(setDoc(doc(db, 'profile', 'main'), profile, { merge: true }));
       if (!existsFlags.theme) writes.push(setDoc(doc(db, 'siteSettings', 'theme'), theme, { merge: true }));
       if (!existsFlags.content) writes.push(setDoc(doc(db, 'siteSettings', 'content'), content, { merge: true }));
+      if (!existsFlags.branding) writes.push(setDoc(doc(db, 'siteSettings', 'branding'), branding, { merge: true }));
+      if (!existsFlags.resume) writes.push(setDoc(doc(db, 'siteSettings', 'resume'), resume, { merge: true }));
+      if (!existsFlags.contact) writes.push(setDoc(doc(db, 'siteSettings', 'contact'), { email: contactEmail || '' }, { merge: true }));
       if (writes.length) {
         Promise.all(writes).catch(() => {});
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allowed, loadingData, loadErrorRaw]);
+
+  // Realtime subscription for contactSubmissions in Admin Messages tab
+  useEffect(() => {
+    if (!allowed || !firebaseReady || !db) {
+      setMessages([]);
+      return undefined;
+    }
+
+    const unsubscribe = onSnapshot(
+      collection(db, 'contactSubmissions'),
+      (snapshot) => {
+        const list = snapshot.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => {
+            const ta = a.createdAt?.toMillis?.() ?? Date.now();
+            const tb = b.createdAt?.toMillis?.() ?? Date.now();
+            return tb - ta;
+          });
+        setMessages(list);
+      },
+      (err) => {
+        pushToast('error', mapFirebaseError(err, 'Could not listen for new messages.'));
+      }
+    );
+
+    return () => unsubscribe();
+  }, [allowed, pushToast]);
 
   useEffect(() => {
     if (!firebaseReady) {
@@ -500,6 +680,11 @@ export default function Admin() {
     () => JSON.stringify(content) !== JSON.stringify(savedContent),
     [content, savedContent]
   );
+  const isBrandingDirty = useMemo(
+    () => JSON.stringify(branding) !== JSON.stringify(savedBranding),
+    [branding, savedBranding]
+  );
+  const isContactEmailDirty = contactEmail !== savedContactEmail;
   const isProjectDraftDirty = useMemo(
     () =>
       Boolean(
@@ -526,7 +711,14 @@ export default function Admin() {
   );
 
   const hasUnsavedChanges =
-    isProfileDirty || isThemeDirty || isContentDirty || isProjectDraftDirty || isExpDraftDirty || isSrvDraftDirty;
+    isProfileDirty ||
+    isThemeDirty ||
+    isContentDirty ||
+    isBrandingDirty ||
+    isContactEmailDirty ||
+    isProjectDraftDirty ||
+    isExpDraftDirty ||
+    isSrvDraftDirty;
 
   useEffect(() => {
     const onBeforeUnload = (e) => {
@@ -544,6 +736,8 @@ export default function Admin() {
       setSavedProfile(data.profile);
       setSavedTheme(data.theme);
       setSavedContent(data.content);
+      setSavedBranding(data.branding);
+      setSavedContactEmail(data.contactEmail);
       pushToast('success', 'Refreshed from Firestore.');
     } else if (loadErrorRaw) {
       pushToast('error', mapFirebaseError(loadErrorRaw, 'Could not refresh data.'));
@@ -584,7 +778,9 @@ export default function Admin() {
   function isCurrentTabDirty(activeTab) {
     if (activeTab === 'hero') return isProfileDirty || isContentDirty;
     if (activeTab === 'about') return isProfileDirty || isContentDirty;
-    if (activeTab === 'skills' || activeTab === 'contact' || activeTab === 'seo') return isContentDirty;
+    if (activeTab === 'contact') return isContentDirty || isContactEmailDirty;
+    if (activeTab === 'branding') return isBrandingDirty;
+    if (activeTab === 'skills' || activeTab === 'seo') return isContentDirty;
     if (activeTab === 'theme') return isThemeDirty;
     if (activeTab === 'projects') return isProjectDraftDirty || isContentDirty;
     if (activeTab === 'experience') return isExpDraftDirty || isContentDirty;
@@ -596,7 +792,12 @@ export default function Admin() {
     if (activeTab === 'hero' || activeTab === 'about') {
       setProfile(savedProfile);
       setContent(savedContent);
-    } else if (activeTab === 'skills' || activeTab === 'contact' || activeTab === 'seo') {
+    } else if (activeTab === 'contact') {
+      setContent(savedContent);
+      setContactEmail(savedContactEmail);
+    } else if (activeTab === 'branding') {
+      setBranding(savedBranding);
+    } else if (activeTab === 'skills' || activeTab === 'seo') {
       setContent(savedContent);
     } else if (activeTab === 'theme') {
       setTheme(savedTheme);
@@ -689,10 +890,14 @@ export default function Admin() {
       pushToast('error', 'Portrait URL must be a valid http(s) URL or local path.');
       return;
     }
+    const cleanRoles = (Array.isArray(profile.roles) ? profile.roles : [])
+      .map((r) => String(r || '').trim())
+      .filter(Boolean);
     const cleanProfile = {
       ...profile,
       name: profile.name.trim(),
       role: profile.role.trim(),
+      roles: cleanRoles,
       intro: profile.intro.trim(),
       photoUrl: profile.photoUrl.trim(),
     };
@@ -744,10 +949,30 @@ export default function Admin() {
   async function handleSaveSectionMeta(sectionKey, e) {
     e.preventDefault();
     if (sectionKey === 'contact') {
-      if (content.contactEmail.trim() && !isValidEmail(content.contactEmail)) {
+      const cleanEmail = contactEmail.trim();
+      if (cleanEmail && !isValidEmail(cleanEmail)) {
         pushToast('error', 'Please enter a valid contact email address.');
         return;
       }
+      setBusyAction(true);
+      markSaveState('contact', 'saving');
+      try {
+        await Promise.all([
+          setDoc(doc(db, 'siteSettings', 'contact'), { email: cleanEmail }, { merge: true }),
+          setDoc(doc(db, 'siteSettings', 'content'), content, { merge: true }),
+        ]);
+        setContactEmail(cleanEmail);
+        setSavedContactEmail(cleanEmail);
+        setSavedContent(content);
+        markSaveState('contact', 'saved');
+        pushToast('success', 'Contact settings saved.');
+      } catch (err) {
+        markSaveState('contact', 'error');
+        pushToast('error', mapFirebaseError(err, 'Could not save contact settings.'));
+      } finally {
+        setBusyAction(false);
+      }
+      return;
     }
     await saveProfileAndContent(sectionKey, null, content);
   }
@@ -846,6 +1071,108 @@ export default function Admin() {
     } finally {
       setBusyAction(false);
     }
+  }
+
+  async function saveBrandingDoc(nextBranding, toastMsg) {
+    setBusyAction(true);
+    markSaveState('branding', 'saving');
+    try {
+      const payload = {
+        logoUrl: (nextBranding.logoUrl || '').trim(),
+        faviconUrl: (nextBranding.faviconUrl || '').trim(),
+      };
+      await setDoc(doc(db, 'siteSettings', 'branding'), payload, { merge: true });
+      setBranding(payload);
+      setSavedBranding(payload);
+      markSaveState('branding', 'saved');
+      if (toastMsg) pushToast('success', toastMsg);
+    } catch (err) {
+      markSaveState('branding', 'error');
+      pushToast('error', mapFirebaseError(err, 'Failed to save branding settings.'));
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleBrandingUpload(kind, e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const setPct = kind === 'favicon' ? setFaviconUploadPct : setLogoUploadPct;
+    setPct(0);
+    try {
+      const url = await uploadBrandingToStorage(kind, file, setPct);
+      const nextBranding =
+        kind === 'favicon' ? { ...branding, faviconUrl: url } : { ...branding, logoUrl: url };
+      await saveBrandingDoc(
+        nextBranding,
+        kind === 'favicon' ? 'Favicon uploaded and saved.' : 'Logo uploaded and saved.'
+      );
+    } catch (err) {
+      pushToast('error', mapFirebaseError(err, 'Branding upload failed.'));
+    } finally {
+      setPct(null);
+    }
+  }
+
+  async function handleResumeUpload(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setResumeUploadPct(0);
+    setBusyAction(true);
+    markSaveState('resume', 'saving');
+    try {
+      const rawUrl = await uploadResumeToStorage(file, setResumeUploadPct);
+      const now = Date.now();
+      const payload = {
+        resumeUrl: appendCacheBuster(rawUrl, now),
+        resumeName: file.name,
+        updatedAt: now,
+      };
+      await setDoc(doc(db, 'siteSettings', 'resume'), payload, { merge: true });
+      setResume(payload);
+      markSaveState('resume', 'saved');
+      pushToast('success', 'Resume PDF uploaded and published.');
+    } catch (err) {
+      markSaveState('resume', 'error');
+      pushToast('error', mapFirebaseError(err, 'Resume upload failed.'));
+    } finally {
+      setResumeUploadPct(null);
+      setBusyAction(false);
+    }
+  }
+
+  function requestDeleteResume() {
+    setConfirmModal({
+      title: 'Delete resume',
+      message: 'Remove the uploaded resume PDF from Storage and hide the Resume buttons on the site?',
+      confirmLabel: 'Delete resume',
+      danger: true,
+      onConfirm: async () => {
+        setConfirmModal((m) => (m ? { ...m, busy: true } : null));
+        try {
+          if (storage) {
+            try {
+              await deleteObject(ref(storage, RESUME_STORAGE_PATH));
+            } catch (storageErr) {
+              if (storageErr?.code !== 'storage/object-not-found') throw storageErr;
+            }
+          }
+          await setDoc(doc(db, 'siteSettings', 'resume'), DEFAULT_RESUME, { merge: true });
+          setResume(DEFAULT_RESUME);
+          markSaveState('resume', 'saved');
+          pushToast('success', 'Resume deleted.');
+        } catch (err) {
+          markSaveState('resume', 'error');
+          pushToast('error', mapFirebaseError(err, 'Could not delete resume.'));
+        } finally {
+          setConfirmModal(null);
+        }
+      },
+    });
   }
 
   async function persistOrder(collectionName, reordered, setter, previous, sectionKey) {
@@ -1001,13 +1328,15 @@ export default function Admin() {
     try {
       const payload = {
         name,
+        tag: newSkill.tag.trim(),
         icon: newSkill.icon.trim(),
         level: newSkill.level.trim(),
+        description: newSkill.description.trim(),
         order: skills.length,
       };
       const created = await addDoc(collection(db, 'skills'), payload);
       setSkills((prev) => [...prev, { id: created.id, ...payload }]);
-      setNewSkill({ name: '', icon: '', level: '' });
+      setNewSkill({ name: '', tag: '', icon: '', level: '', description: '' });
       markSaveState('skills', 'saved');
       pushToast('success', 'Skill added.');
     } catch (err) {
@@ -1029,8 +1358,10 @@ export default function Admin() {
     try {
       const payload = {
         name,
+        tag: editingSkillDraft.tag.trim(),
         icon: editingSkillDraft.icon.trim(),
         level: editingSkillDraft.level.trim(),
+        description: editingSkillDraft.description.trim(),
       };
       await updateDoc(doc(db, 'skills', skillId), payload);
       setSkills((prev) => prev.map((s) => (s.id === skillId ? { ...s, ...payload } : s)));
@@ -1257,7 +1588,9 @@ export default function Admin() {
     { id: 'experience', Icon: Briefcase, label: 'Experience', dirty: isExpDraftDirty },
     { id: 'services', Icon: Wrench, label: 'Services', dirty: isSrvDraftDirty },
     { id: 'projects', Icon: FolderKanban, label: 'Projects', dirty: isProjectDraftDirty },
-    { id: 'contact', Icon: Phone, label: 'Contact & Socials', dirty: tab === 'contact' && isContentDirty },
+    { id: 'contact', Icon: Phone, label: 'Contact & Socials', dirty: tab === 'contact' && (isContentDirty || isContactEmailDirty) },
+    { id: 'branding', Icon: ImageIcon, label: 'Branding', dirty: isBrandingDirty },
+    { id: 'resume', Icon: FileText, label: 'Resume', dirty: false },
     { id: 'seo', Icon: Globe, label: 'Footer & SEO', dirty: tab === 'seo' && isContentDirty },
     { id: 'theme', Icon: Palette, label: 'Theme', dirty: isThemeDirty },
     { id: 'messages', Icon: Mail, label: 'Messages', badge: unreadCount },
@@ -1272,8 +1605,7 @@ export default function Admin() {
     <div className={`admin-layout ${previewOpen ? 'with-preview' : ''}`}>
       <aside className="admin-sidebar">
         <Link className="wordmark" to="/">
-          {content.brandMark || 'R'}
-          <span>.</span>
+          <BrandMark logoUrl={branding.logoUrl} brandMark={content.brandMark} alt={profile.name} />
         </Link>
         <span className="admin-kicker">CONTROL ROOM</span>
 
@@ -1457,6 +1789,76 @@ export default function Admin() {
                       disabled={busyAction}
                     />
                   </label>
+                </div>
+
+                <div className="sub-card">
+                  <label>
+                    Extra typing roles (optional — cycles after primary role)
+                    <div className="inline-add-row">
+                      <input
+                        value={extraRoleDraft}
+                        placeholder="e.g. Creative Web Engineer"
+                        onChange={(e) => setExtraRoleDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const clean = extraRoleDraft.trim();
+                            if (!clean) return;
+                            const nextRoles = [...(Array.isArray(profile.roles) ? profile.roles : []), clean];
+                            setProfile({ ...profile, roles: nextRoles });
+                            setExtraRoleDraft('');
+                          }
+                        }}
+                        disabled={busyAction}
+                      />
+                      <button
+                        type="button"
+                        className="button button-ghost"
+                        onClick={() => {
+                          const clean = extraRoleDraft.trim();
+                          if (!clean) return;
+                          const nextRoles = [...(Array.isArray(profile.roles) ? profile.roles : []), clean];
+                          setProfile({ ...profile, roles: nextRoles });
+                          setExtraRoleDraft('');
+                        }}
+                        disabled={busyAction || !extraRoleDraft.trim()}
+                      >
+                        <Plus size={14} /> Add role
+                      </button>
+                    </div>
+                  </label>
+
+                  {Array.isArray(profile.roles) && profile.roles.length > 0 && (
+                    <div className="roles-chip-list">
+                      {profile.roles.map((item, idx) => (
+                        <div className="role-edit-row" key={`${idx}-${item}`}>
+                          <input
+                            value={item}
+                            aria-label={`Extra role ${idx + 1}`}
+                            onChange={(e) => {
+                              const next = [...profile.roles];
+                              next[idx] = e.target.value;
+                              setProfile({ ...profile, roles: next });
+                            }}
+                            disabled={busyAction}
+                          />
+                          <button
+                            type="button"
+                            className="icon-btn danger-text"
+                            title="Remove role"
+                            aria-label={`Remove role ${item}`}
+                            onClick={() => {
+                              const next = profile.roles.filter((_, i) => i !== idx);
+                              setProfile({ ...profile, roles: next });
+                            }}
+                            disabled={busyAction}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <label>
@@ -1683,28 +2085,37 @@ export default function Admin() {
                   </div>
                 </form>
 
-                <form className="skill-add-grid" onSubmit={handleAddSkill}>
-                  <input
-                    placeholder="Skill name (e.g. React.js) *"
-                    value={newSkill.name}
-                    onChange={(e) => setNewSkill({ ...newSkill, name: e.target.value })}
+                <form className="sub-card skill-add-form" onSubmit={handleAddSkill}>
+                  <div className="skill-add-grid">
+                    <input
+                      placeholder="Skill name (e.g. React.js) *"
+                      value={newSkill.name}
+                      onChange={(e) => setNewSkill({ ...newSkill, name: e.target.value })}
+                      disabled={busyAction}
+                    />
+                    <input
+                      placeholder="Category / tag (e.g. Frontend, 3D)"
+                      value={newSkill.tag}
+                      onChange={(e) => setNewSkill({ ...newSkill, tag: e.target.value })}
+                      disabled={busyAction}
+                    />
+                    <input
+                      placeholder="Icon / badge (optional)"
+                      value={newSkill.icon}
+                      onChange={(e) => setNewSkill({ ...newSkill, icon: e.target.value })}
+                      disabled={busyAction}
+                    />
+                    <button className="button button-light" type="submit" disabled={busyAction}>
+                      <Plus size={16} /> Add
+                    </button>
+                  </div>
+                  <textarea
+                    rows="2"
+                    placeholder="Short description shown when this skill card is active or hovered"
+                    value={newSkill.description}
+                    onChange={(e) => setNewSkill({ ...newSkill, description: e.target.value })}
                     disabled={busyAction}
                   />
-                  <input
-                    placeholder="Icon / badge (optional)"
-                    value={newSkill.icon}
-                    onChange={(e) => setNewSkill({ ...newSkill, icon: e.target.value })}
-                    disabled={busyAction}
-                  />
-                  <input
-                    placeholder="Level (optional, e.g. Core)"
-                    value={newSkill.level}
-                    onChange={(e) => setNewSkill({ ...newSkill, level: e.target.value })}
-                    disabled={busyAction}
-                  />
-                  <button className="button button-light" type="submit" disabled={busyAction}>
-                    <Plus size={16} /> Add
-                  </button>
                 </form>
 
                 {skills.length === 0 ? (
@@ -1735,39 +2146,53 @@ export default function Admin() {
                         onDragEnd={() => setDragSkillId(null)}
                       >
                         {editingSkillId === s.id ? (
-                          <div className="skill-edit-row">
-                            <input
-                              value={editingSkillDraft.name}
-                              onChange={(e) =>
-                                setEditingSkillDraft({ ...editingSkillDraft, name: e.target.value })
-                              }
-                              placeholder="Skill name"
-                              disabled={busyAction}
-                            />
-                            <input
-                              value={editingSkillDraft.icon}
-                              onChange={(e) =>
-                                setEditingSkillDraft({ ...editingSkillDraft, icon: e.target.value })
-                              }
-                              placeholder="Icon"
-                              disabled={busyAction}
-                            />
-                            <input
-                              value={editingSkillDraft.level}
-                              onChange={(e) =>
-                                setEditingSkillDraft({ ...editingSkillDraft, level: e.target.value })
-                              }
-                              placeholder="Level"
-                              disabled={busyAction}
-                            />
-                            <div className="row-actions">
-                              <button type="button" onClick={() => saveEditedSkill(s.id)} disabled={busyAction}>
-                                <Check size={15} />
-                              </button>
-                              <button type="button" onClick={() => setEditingSkillId('')} disabled={busyAction}>
-                                <X size={15} />
-                              </button>
+                          <div className="skill-edit-card">
+                            <div className="skill-edit-row">
+                              <input
+                                value={editingSkillDraft.name}
+                                onChange={(e) =>
+                                  setEditingSkillDraft({ ...editingSkillDraft, name: e.target.value })
+                                }
+                                placeholder="Skill name *"
+                                disabled={busyAction}
+                              />
+                              <input
+                                value={editingSkillDraft.tag}
+                                onChange={(e) =>
+                                  setEditingSkillDraft({ ...editingSkillDraft, tag: e.target.value })
+                                }
+                                placeholder="Category / tag"
+                                disabled={busyAction}
+                              />
+                              <input
+                                value={editingSkillDraft.icon}
+                                onChange={(e) =>
+                                  setEditingSkillDraft({ ...editingSkillDraft, icon: e.target.value })
+                                }
+                                placeholder="Icon"
+                                disabled={busyAction}
+                              />
+                              <div className="row-actions">
+                                <button type="button" onClick={() => saveEditedSkill(s.id)} disabled={busyAction}>
+                                  <Check size={15} />
+                                </button>
+                                <button type="button" onClick={() => setEditingSkillId('')} disabled={busyAction}>
+                                  <X size={15} />
+                                </button>
+                              </div>
                             </div>
+                            <textarea
+                              rows="2"
+                              value={editingSkillDraft.description}
+                              onChange={(e) =>
+                                setEditingSkillDraft({
+                                  ...editingSkillDraft,
+                                  description: e.target.value,
+                                })
+                              }
+                              placeholder="Skill description"
+                              disabled={busyAction}
+                            />
                           </div>
                         ) : (
                           <>
@@ -1778,7 +2203,13 @@ export default function Admin() {
                                   {s.icon ? `${s.icon} ` : ''}
                                   {s.name}
                                 </b>
-                                {s.level && <small>Level: {s.level}</small>}
+                                {(s.tag || s.level || s.description) && (
+                                  <small>
+                                    {s.tag || s.level ? `Tag: ${s.tag || s.level}` : ''}
+                                    {(s.tag || s.level) && s.description ? ' · ' : ''}
+                                    {s.description || ''}
+                                  </small>
+                                )}
                               </div>
                             </div>
                             <div className="row-actions">
@@ -1814,8 +2245,10 @@ export default function Admin() {
                                   setEditingSkillId(s.id);
                                   setEditingSkillDraft({
                                     name: s.name || '',
+                                    tag: s.tag || s.level || '',
                                     icon: s.icon || '',
                                     level: s.level || '',
+                                    description: s.description || '',
                                   });
                                 }}
                                 disabled={busyAction}
@@ -2603,11 +3036,11 @@ export default function Admin() {
                       />
                     </label>
                     <label>
-                      Contact email
+                      Contact email (stored in siteSettings/contact)
                       <input
                         type="email"
-                        value={content.contactEmail}
-                        onChange={(e) => setContent({ ...content, contactEmail: e.target.value })}
+                        value={contactEmail}
+                        onChange={(e) => setContactEmail(e.target.value)}
                         placeholder="you@domain.com"
                         disabled={busyAction}
                       />
@@ -2948,6 +3381,238 @@ export default function Admin() {
               </div>
             )}
 
+            {tab === 'branding' && (
+              <form
+                className="admin-panel admin-panel-wide"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  saveBrandingDoc(branding, 'Branding saved.');
+                }}
+              >
+                <div className="panel-head">
+                  <div>
+                    <h2>Logo & Favicon</h2>
+                    <p>
+                      Uploaded to Firebase Storage under <code>portfolio/branding/</code> and stored in{' '}
+                      <code>siteSettings/branding</code>.
+                    </p>
+                  </div>
+                  <SaveBadge state={saveStates.branding} />
+                </div>
+
+                <div className="upload-row">
+                  <div className="branding-row-head">
+                    <div>
+                      <strong>Site Logo</strong>
+                      <small>PNG, SVG, or WebP (max 2 MB). Replaces the text wordmark everywhere.</small>
+                    </div>
+                    {branding.logoUrl && (
+                      <button
+                        type="button"
+                        className="button button-ghost danger-text"
+                        onClick={() => saveBrandingDoc({ ...branding, logoUrl: '' }, 'Logo removed.')}
+                        disabled={busyAction || logoUploadPct !== null}
+                      >
+                        <Trash2 size={14} /> Remove logo
+                      </button>
+                    )}
+                  </div>
+
+                  <label className="file-upload-label">
+                    <span>
+                      <Upload size={15} /> {branding.logoUrl ? 'Replace logo' : 'Upload logo'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/png,image/svg+xml,image/webp"
+                      onChange={(e) => handleBrandingUpload('logo', e)}
+                      disabled={busyAction || logoUploadPct !== null}
+                    />
+                  </label>
+
+                  {logoUploadPct !== null && (
+                    <div className="upload-progress">
+                      <div className="upload-progress-bar" style={{ width: `${logoUploadPct}%` }} />
+                      <span>Uploading logo… {logoUploadPct}%</span>
+                    </div>
+                  )}
+
+                  <div className="branding-preview-box">
+                    <div className="branding-preview-stage">
+                      <BrandMark
+                        logoUrl={branding.logoUrl}
+                        brandMark={content.brandMark}
+                        alt={profile.name}
+                      />
+                    </div>
+                    <small>
+                      {branding.logoUrl
+                        ? 'Active logo preview (used in header, footer, loader, and sidebar).'
+                        : 'No logo uploaded — showing fallback text wordmark.'}
+                    </small>
+                  </div>
+                </div>
+
+                <div className="upload-row">
+                  <div className="branding-row-head">
+                    <div>
+                      <strong>Browser Favicon (optional)</strong>
+                      <small>
+                        PNG, SVG, WebP, or ICO (max 2 MB). Uses your site logo automatically if left empty.
+                      </small>
+                    </div>
+                    {branding.faviconUrl && (
+                      <button
+                        type="button"
+                        className="button button-ghost danger-text"
+                        onClick={() =>
+                          saveBrandingDoc({ ...branding, faviconUrl: '' }, 'Custom favicon removed.')
+                        }
+                        disabled={busyAction || faviconUploadPct !== null}
+                      >
+                        <Trash2 size={14} /> Remove favicon
+                      </button>
+                    )}
+                  </div>
+
+                  <label className="file-upload-label">
+                    <span>
+                      <Upload size={15} /> {branding.faviconUrl ? 'Replace favicon' : 'Upload favicon'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/png,image/svg+xml,image/webp,image/x-icon,.ico"
+                      onChange={(e) => handleBrandingUpload('favicon', e)}
+                      disabled={busyAction || faviconUploadPct !== null}
+                    />
+                  </label>
+
+                  {faviconUploadPct !== null && (
+                    <div className="upload-progress">
+                      <div className="upload-progress-bar" style={{ width: `${faviconUploadPct}%` }} />
+                      <span>Uploading favicon… {faviconUploadPct}%</span>
+                    </div>
+                  )}
+
+                  {(branding.faviconUrl || branding.logoUrl) && (
+                    <div className="branding-preview-box">
+                      <div className="branding-preview-stage favicon-stage">
+                        <img
+                          src={branding.faviconUrl || branding.logoUrl}
+                          alt="Browser favicon preview"
+                        />
+                      </div>
+                      <small>
+                        {branding.faviconUrl
+                          ? 'Custom favicon active in browser tab.'
+                          : 'Using site logo as browser tab favicon.'}
+                      </small>
+                    </div>
+                  )}
+                </div>
+
+                <div className="panel-actions">
+                  <button
+                    className="button button-light"
+                    type="submit"
+                    disabled={busyAction || logoUploadPct !== null || faviconUploadPct !== null}
+                  >
+                    <Save size={16} /> Save branding
+                  </button>
+                  {isBrandingDirty && (
+                    <button
+                      type="button"
+                      className="button button-ghost"
+                      onClick={() => setBranding(savedBranding)}
+                      disabled={busyAction}
+                    >
+                      <RotateCcw size={15} /> Revert
+                    </button>
+                  )}
+                </div>
+              </form>
+            )}
+
+            {tab === 'resume' && (
+              <div className="admin-panel admin-panel-wide">
+                <div className="panel-head">
+                  <div>
+                    <h2>Resume (PDF)</h2>
+                    <p>
+                      Uploaded to Firebase Storage at <code>portfolio/resume/resume.pdf</code> and saved in{' '}
+                      <code>siteSettings/resume</code>.
+                    </p>
+                  </div>
+                  <SaveBadge state={saveStates.resume} />
+                </div>
+
+                <div className="upload-row">
+                  <div className="branding-row-head">
+                    <div>
+                      <strong>{resume.resumeUrl ? 'Replace Resume PDF' : 'Upload Resume PDF'}</strong>
+                      <small>PDF only, max 5 MB. Public Resume buttons stay hidden until uploaded.</small>
+                    </div>
+                    {resume.resumeUrl && (
+                      <button
+                        type="button"
+                        className="button button-ghost danger-text"
+                        onClick={requestDeleteResume}
+                        disabled={busyAction || resumeUploadPct !== null}
+                      >
+                        <Trash2 size={14} /> Delete
+                      </button>
+                    )}
+                  </div>
+
+                  <label className="file-upload-label">
+                    <span>
+                      <Upload size={15} /> {resume.resumeUrl ? 'Replace PDF' : 'Choose PDF'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="application/pdf,.pdf"
+                      onChange={handleResumeUpload}
+                      disabled={busyAction || resumeUploadPct !== null}
+                    />
+                  </label>
+
+                  {resumeUploadPct !== null && (
+                    <div className="upload-progress">
+                      <div className="upload-progress-bar" style={{ width: `${resumeUploadPct}%` }} />
+                      <span>Uploading resume… {resumeUploadPct}%</span>
+                    </div>
+                  )}
+                </div>
+
+                {resume.resumeUrl ? (
+                  <div className="resume-status-card">
+                    <div className="row-main">
+                      <FileText size={20} className="modal-icon" />
+                      <div>
+                        <b>{resume.resumeName || 'resume.pdf'}</b>
+                        <small>Uploaded: {formatDate(resume.updatedAt)}</small>
+                      </div>
+                    </div>
+                    <div className="panel-actions">
+                      <a
+                        href={resume.resumeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="button button-light"
+                      >
+                        <Eye size={15} /> Preview PDF
+                      </a>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="admin-empty-state">
+                    <FileText size={24} />
+                    <p>No resume uploaded yet. The Resume button is hidden on the public site.</p>
+                  </div>
+                )}
+              </div>
+            )}
+
             {tab === 'seo' && (
               <form
                 className="admin-panel admin-panel-wide"
@@ -3177,7 +3842,12 @@ export default function Admin() {
                                 <strong>{m.name || 'Anonymous'}</strong>
                                 {!isRead && <span className="status-pill visible">Unread</span>}
                               </div>
-                              <a href={`mailto:${m.email}`} className="message-email">
+                              <a
+                                href={`mailto:${m.email}?subject=${encodeURIComponent(
+                                  m.subject ? `Re: ${m.subject}` : 'Reply'
+                                )}`}
+                                className="message-email"
+                              >
                                 {m.email}
                               </a>
                             </div>

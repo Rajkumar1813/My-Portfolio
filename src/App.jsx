@@ -6,9 +6,10 @@ import Portfolio from './components/Portfolio';
 import { useSiteContent } from './hooks/useSiteContent';
 
 const Admin = lazy(() => import('./pages/Admin'));
-const INTRO_SEEN_KEY = 'portfolio-intro-seen';
+const FALLBACK_HERO_PORTRAIT = '/rajkumar-portrait.png';
+const LOADER_SAFETY_TIMEOUT_MS = 4000;
 
-class AdminErrorBoundary extends Component {
+class PageErrorBoundary extends Component {
   constructor(props) {
     super(props);
     this.state = { error: null };
@@ -23,8 +24,8 @@ class AdminErrorBoundary extends Component {
       return (
         <div className="admin-screen">
           <div className="admin-login">
-            <span className="admin-kicker">RAJKUMAR / CONTROL ROOM</span>
-            <h1>Admin failed to load</h1>
+            <span className="admin-kicker">{this.props.kicker || 'RAJKUMAR / PORTFOLIO'}</span>
+            <h1>{this.props.heading || 'Something went wrong'}</h1>
             <p>{this.state.error.message || 'An unexpected error occurred.'}</p>
             <button
               type="button"
@@ -41,45 +42,81 @@ class AdminErrorBoundary extends Component {
   }
 }
 
-function readIntroSeen() {
-  try {
-    return Boolean(sessionStorage.getItem(INTRO_SEEN_KEY));
-  } catch {
-    return false;
-  }
-}
-
-function writeIntroSeen() {
-  try {
-    sessionStorage.setItem(INTRO_SEEN_KEY, '1');
-  } catch {
-    // Ignore storage restrictions in private browsing
-  }
-}
-
 function Home() {
   const siteData = useSiteContent();
-  const [introSeen] = useState(readIntroSeen);
-  const [animDone, setAnimDone] = useState(introSeen);
+  const [animDone, setAnimDone] = useState(false);
+  const [heroImageReady, setHeroImageReady] = useState(false);
   const [timedOut, setTimedOut] = useState(false);
+  const [skipped, setSkipped] = useState(false);
 
   const handleAnimComplete = useCallback(() => {
     setAnimDone(true);
-    writeIntroSeen();
   }, []);
 
+  const handleSkip = useCallback(() => {
+    setSkipped(true);
+    setAnimDone(true);
+  }, []);
+
+  // Preload the active hero portrait once Firestore settings arrive
   useEffect(() => {
-    if (introSeen && siteData.ready) return;
+    if (!siteData.ready) return;
+
+    let active = true;
+    const primaryUrl = siteData.profile?.photoUrl?.trim() || FALLBACK_HERO_PORTRAIT;
+    const img = new Image();
+    if (/^https?:\/\//i.test(primaryUrl)) {
+      img.crossOrigin = 'anonymous';
+    }
+
+    const markReady = () => {
+      if (active) setHeroImageReady(true);
+    };
+
+    img.onload = markReady;
+    img.onerror = () => {
+      if (!active) return;
+      if (primaryUrl !== FALLBACK_HERO_PORTRAIT) {
+        const fallback = new Image();
+        fallback.onload = markReady;
+        fallback.onerror = markReady;
+        fallback.src = FALLBACK_HERO_PORTRAIT;
+      } else {
+        markReady();
+      }
+    };
+    img.src = primaryUrl;
+
+    return () => {
+      active = false;
+    };
+  }, [siteData.ready, siteData.profile?.photoUrl]);
+
+  const assetsReady = (siteData.ready && heroImageReady) || timedOut;
+  const showLoader = !skipped && !(animDone && assetsReady);
+
+  // Single 4s safety timeout so slow or offline loads never trap the visitor
+  useEffect(() => {
+    if (!showLoader) return;
     const safety = setTimeout(() => {
       setAnimDone(true);
       setTimedOut(true);
-      writeIntroSeen();
-    }, 5000);
+    }, LOADER_SAFETY_TIMEOUT_MS);
     return () => clearTimeout(safety);
-  }, [introSeen, siteData.ready]);
+  }, [showLoader]);
 
-  const dataReady = siteData.ready || timedOut;
-  const showLoader = !introSeen ? !(animDone && dataReady) : !dataReady;
+  // Lock page scroll while the intro loader is visible
+  useEffect(() => {
+    if (!showLoader) return;
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+    };
+  }, [showLoader]);
 
   return (
     <>
@@ -88,8 +125,9 @@ function Home() {
         {showLoader && (
           <Loader
             onAnimComplete={handleAnimComplete}
+            onSkip={handleSkip}
             caption={siteData.content.loaderCaption}
-            waitingForData={animDone && !dataReady}
+            waitingForData={animDone && !assetsReady}
           />
         )}
       </AnimatePresence>
@@ -103,14 +141,21 @@ export default function App() {
       <Route
         path="/admin"
         element={
-          <AdminErrorBoundary>
+          <PageErrorBoundary kicker="RAJKUMAR / CONTROL ROOM" heading="Admin failed to load">
             <Suspense fallback={<div className="admin-screen">Loading control room…</div>}>
               <Admin />
             </Suspense>
-          </AdminErrorBoundary>
+          </PageErrorBoundary>
         }
       />
-      <Route path="*" element={<Home />} />
+      <Route
+        path="*"
+        element={
+          <PageErrorBoundary kicker="RAJKUMAR / PORTFOLIO" heading="Failed to render page">
+            <Home />
+          </PageErrorBoundary>
+        }
+      />
     </Routes>
   );
 }

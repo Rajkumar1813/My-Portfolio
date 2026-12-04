@@ -33,14 +33,15 @@ Open the local URL printed by Vite (default `http://localhost:5173`).
 
 Never make the `admins` collection writable from clients. Create or update `admins/{uid}` documents only in Firebase Console or via the Firebase Admin SDK.
 
-## 3. Run the Node backend API (ImageKit upload auth + Contact API)
+## 3. Contact form & Node API (ImageKit upload auth)
 
-The Express server in `server/index.js` signs authenticated ImageKit.io uploads (`GET /api/imagekit/auth`) and optionally saves contact form submissions (`POST /api/contact`).
+The public contact form writes submissions directly to Firestore (`contactSubmissions`) using validated security rules (`firestore.rules`), so it works even on static hosting without a separate Node server. Admin reads them in realtime on `/admin` → **Messages**.
+
+The Express server in `server/index.js` signs authenticated ImageKit.io uploads (`GET /api/imagekit/auth`):
 
 1. Set `VITE_API_URL=http://localhost:5050` and `CORS_ORIGIN=http://localhost:5173` in `.env`.
 2. Add your `IMAGEKIT_PRIVATE_KEY`, `VITE_IMAGEKIT_PUBLIC_KEY`, and `VITE_IMAGEKIT_URL_ENDPOINT` to `.env`.
-3. *(Optional for contact API)* Place your Firebase Service Account single-line JSON in `FIREBASE_SERVICE_ACCOUNT_JSON`. If omitted, the contact form automatically falls back to validated direct Firestore writes (`contactSubmissions`) enabled by `firestore.rules`.
-4. Start the API:
+3. Start the API:
 
 ```bash
 npm run server

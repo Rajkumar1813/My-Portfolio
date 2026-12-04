@@ -7,6 +7,24 @@ service firebase.storage {
         && firestore.get(/databases/(default)/documents/admins/$(request.auth.uid)).data.active != false;
     }
 
+    match /portfolio/branding/{allPaths=**} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && request.resource != null
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('image/(png|svg\\+xml|webp|x-icon|vnd\\.microsoft\\.icon)');
+      allow delete: if isAdmin();
+    }
+
+    match /portfolio/resume/{allPaths=**} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType == 'application/pdf';
+      allow delete: if isAdmin();
+    }
+
     match /portfolio/{allPaths=**} {
       allow read: if true;
       allow create, update: if isAdmin()

@@ -10,9 +10,10 @@ let memoryCache = null;
 
 export const DEFAULT_PROFILE = {
   name: 'Rajkumar',
-  role: '[Your role, e.g. Frontend Developer]',
-  intro: '[Two lines about what you build and where you are based.]',
-  about: '[A few sentences about how you work, what you focus on, and what you have shipped recently.]',
+  role: '',
+  roles: [],
+  intro: '',
+  about: '',
   photoUrl: '',
 };
 
@@ -20,6 +21,17 @@ export const DEFAULT_THEME = {
   primary: '#0A0A0A',
   secondary: '#FFFFFF',
   accent: '#F3E9A8',
+};
+
+export const DEFAULT_BRANDING = {
+  logoUrl: '',
+  faviconUrl: '',
+};
+
+export const DEFAULT_RESUME = {
+  resumeUrl: '',
+  resumeName: '',
+  updatedAt: null,
 };
 
 export const DEFAULT_CONTENT = {
@@ -35,9 +47,9 @@ export const DEFAULT_CONTENT = {
 
   // Hero
   availabilityEnabled: false,
-  availabilityText: '[Availability, e.g. Open for frontend roles]',
-  outlineWord: '[Discipline, e.g. FRONTEND]',
-  heroEyebrowPrefix: '[Location, e.g. Bengaluru]',
+  availabilityText: '',
+  outlineWord: '',
+  heroEyebrowPrefix: '',
   heroPrimaryCta: 'See work',
   heroSecondaryCta: 'Write to me',
   scrollCueText: 'Scroll',
@@ -46,44 +58,43 @@ export const DEFAULT_CONTENT = {
 
   // About
   aboutLabel: 'About',
-  aboutHeading: '[Short first-person heading, e.g. I build fast web apps from scratch.]',
+  aboutHeading: '',
   aboutHeadingAccent: '',
-  aboutSubtext: '[One-line current focus, e.g. Working mostly with React, TypeScript, and WebGL.]',
+  aboutSubtext: '',
   aboutLinkText: 'Get in touch',
 
   // Skills
   skillsLabel: 'Stack',
   skillsHeading: 'Tools I use daily',
   skillsHeadingAccent: '',
-  skillsSubtext: '[Short note about your core technical stack.]',
+  skillsSubtext: '',
 
   // Experience (renders only when entries exist)
   experienceLabel: 'Experience',
   experienceHeading: 'Work history',
   experienceHeadingAccent: '',
-  experienceSubtext: '[Short note about past roles or freelance work.]',
+  experienceSubtext: '',
 
   // Services (renders only when entries exist)
   servicesLabel: 'Services',
   servicesHeading: 'What I do',
   servicesHeadingAccent: '',
-  servicesSubtext: '[Short note on the kind of work you take on.]',
+  servicesSubtext: '',
 
   // Projects
   projectsLabel: 'Work',
   projectsHeading: 'Selected projects',
   projectsHeadingAccent: '',
-  projectsSubtext: '[Short note about what these projects cover.]',
+  projectsSubtext: '',
   showProjectsWhenEmpty: false,
   projectsEmptyTitle: 'Projects',
-  projectsEmptyText: '[Note while adding projects, e.g. New case studies are being added.]',
+  projectsEmptyText: '',
 
-  // Contact & Socials (empty URLs/email stay hidden until set in Admin)
+  // Contact & Socials (email lives in siteSettings/contact; empty URLs stay hidden until set in Admin)
   contactLabel: 'Contact',
-  contactHeading: '[Short contact heading, e.g. Say hello.]',
+  contactHeading: 'Contact',
   contactHeadingAccent: '',
-  contactBlurb: '[Short note on what to reach out about and typical reply time.]',
-  contactEmail: '',
+  contactBlurb: '',
   socialLinks: [],
   contactFormNameLabel: 'Name',
   contactFormNamePlaceholder: 'Your name',
@@ -99,11 +110,11 @@ export const DEFAULT_CONTENT = {
   contactFormErrorText: 'Could not send right now. Try again shortly.',
 
   // Footer, Loader & SEO
-  footerText: '[Footer credit, e.g. Built by Rajkumar]',
+  footerText: '',
   backToTopText: 'Top',
   loaderCaption: '',
-  seoTitle: '[Site title, e.g. Rajkumar — Frontend Developer]',
-  seoDescription: '[Short meta description for search engines.]',
+  seoTitle: 'Rajkumar',
+  seoDescription: 'Rajkumar portfolio',
 };
 
 function readPublicCache() {
@@ -167,6 +178,29 @@ export function applySeoMetadata(content = DEFAULT_CONTENT) {
   const metaDesc = document.querySelector('meta[name="description"]');
   if (metaDesc && content?.seoDescription) {
     metaDesc.setAttribute('content', content.seoDescription);
+  }
+}
+
+export function applyBrandingMetadata(branding = DEFAULT_BRANDING) {
+  if (typeof document === 'undefined') return;
+  const iconHref = (branding?.faviconUrl || branding?.logoUrl || '').trim();
+
+  // Preload logo image early to avoid visual flash
+  if (branding?.logoUrl?.trim()) {
+    const img = new Image();
+    img.src = branding.logoUrl.trim();
+  }
+
+  let link = document.querySelector('link[rel="icon"]');
+  if (iconHref) {
+    if (!link) {
+      link = document.createElement('link');
+      link.setAttribute('rel', 'icon');
+      document.head.appendChild(link);
+    }
+    link.setAttribute('href', iconHref);
+  } else if (link) {
+    link.remove();
   }
 }
 
@@ -248,24 +282,28 @@ async function fetchProjectsSafely(includeHidden) {
 
 export function useSiteContent({
   includeHidden = false,
-  includeMessages = false,
   enabled = true,
   applySeo = true,
 } = {}) {
-  const initialCache = !includeHidden && !includeMessages && firebaseReady ? readPublicCache() : null;
+  const initialCache = !includeHidden && firebaseReady ? readPublicCache() : null;
 
   const [profile, setProfile] = useState(() => initialCache?.profile || DEFAULT_PROFILE);
   const [theme, setTheme] = useState(() => initialCache?.theme || DEFAULT_THEME);
   const [content, setContent] = useState(() => initialCache?.content || DEFAULT_CONTENT);
+  const [branding, setBranding] = useState(() => initialCache?.branding || DEFAULT_BRANDING);
+  const [resume, setResume] = useState(() => initialCache?.resume || DEFAULT_RESUME);
+  const [contactEmail, setContactEmail] = useState(() => initialCache?.contactEmail || '');
   const [projects, setProjects] = useState(() => initialCache?.projects || []);
   const [skills, setSkills] = useState(() => initialCache?.skills || []);
   const [experience, setExperience] = useState(() => initialCache?.experience || []);
   const [services, setServices] = useState(() => initialCache?.services || []);
-  const [messages, setMessages] = useState([]);
   const [existsFlags, setExistsFlags] = useState({
     profile: true,
     theme: true,
     content: true,
+    branding: true,
+    resume: true,
+    contact: true,
   });
   const [ready, setReady] = useState(() => Boolean(!firebaseReady || initialCache));
   const [loading, setLoading] = useState(() => Boolean(firebaseReady && enabled && !initialCache));
@@ -287,25 +325,34 @@ export function useSiteContent({
           profileSnap,
           themeSnap,
           contentSnap,
+          brandingSnap,
+          resumeSnap,
+          contactSnap,
           loadedProjects,
           skillsSnap,
           experienceSnap,
           servicesSnap,
-          messagesSnap,
         ] = await Promise.all([
           getDoc(doc(db, 'profile', 'main')),
           getDoc(doc(db, 'siteSettings', 'theme')),
           getDoc(doc(db, 'siteSettings', 'content')),
+          getDoc(doc(db, 'siteSettings', 'branding')),
+          getDoc(doc(db, 'siteSettings', 'resume')),
+          getDoc(doc(db, 'siteSettings', 'contact')),
           fetchProjectsSafely(includeHidden),
           getDocs(collection(db, 'skills')),
           getDocs(collection(db, 'experience')),
           getDocs(collection(db, 'services')),
-          includeMessages ? getDocs(collection(db, 'contactSubmissions')) : Promise.resolve(null),
         ]);
 
-        const nextProfile = profileSnap.exists()
-          ? { ...DEFAULT_PROFILE, ...profileSnap.data() }
-          : DEFAULT_PROFILE;
+        const rawProfile = profileSnap.exists() ? profileSnap.data() : {};
+        const nextProfile = {
+          ...DEFAULT_PROFILE,
+          ...rawProfile,
+          roles: Array.isArray(rawProfile.roles)
+            ? rawProfile.roles.map((r) => String(r || '').trim()).filter(Boolean)
+            : [],
+        };
         const nextTheme = themeSnap.exists()
           ? { ...DEFAULT_THEME, ...themeSnap.data() }
           : DEFAULT_THEME;
@@ -315,35 +362,47 @@ export function useSiteContent({
           ...rawContent,
           socialLinks: resolveSocialLinks(rawContent),
         };
+        const nextBranding = brandingSnap.exists()
+          ? { ...DEFAULT_BRANDING, ...brandingSnap.data() }
+          : DEFAULT_BRANDING;
+        const nextResume = resumeSnap.exists()
+          ? { ...DEFAULT_RESUME, ...resumeSnap.data() }
+          : DEFAULT_RESUME;
+        const nextContactEmail = contactSnap.exists()
+          ? String(contactSnap.data()?.email || '').trim()
+          : '';
 
         const nextSkills = sortByOrder(skillsSnap.docs).filter((s) => s.name);
         const nextExperience = sortByOrder(experienceSnap.docs);
         const nextServices = sortByOrder(servicesSnap.docs);
-        const nextMessages = messagesSnap
-          ? messagesSnap.docs
-              .map((d) => ({ id: d.id, ...d.data() }))
-              .sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0))
-          : [];
 
         setProfile(nextProfile);
         setTheme(nextTheme);
         setContent(nextContent);
+        setBranding(nextBranding);
+        setResume(nextResume);
+        setContactEmail(nextContactEmail);
         setProjects(loadedProjects);
         setSkills(nextSkills);
         setExperience(nextExperience);
         setServices(nextServices);
-        if (includeMessages) setMessages(nextMessages);
         setExistsFlags({
           profile: profileSnap.exists(),
           theme: themeSnap.exists(),
           content: contentSnap.exists(),
+          branding: brandingSnap.exists(),
+          resume: resumeSnap.exists(),
+          contact: contactSnap.exists(),
         });
 
-        if (!includeHidden && !includeMessages) {
+        if (!includeHidden) {
           writePublicCache({
             profile: nextProfile,
             theme: nextTheme,
             content: nextContent,
+            branding: nextBranding,
+            resume: nextResume,
+            contactEmail: nextContactEmail,
             projects: loadedProjects,
             skills: nextSkills,
             experience: nextExperience,
@@ -356,15 +415,20 @@ export function useSiteContent({
           profile: nextProfile,
           theme: nextTheme,
           content: nextContent,
+          branding: nextBranding,
+          resume: nextResume,
+          contactEmail: nextContactEmail,
           projects: loadedProjects,
           skills: nextSkills,
           experience: nextExperience,
           services: nextServices,
-          messages: nextMessages,
           exists: {
             profile: profileSnap.exists(),
             theme: themeSnap.exists(),
             content: contentSnap.exists(),
+            branding: brandingSnap.exists(),
+            resume: resumeSnap.exists(),
+            contact: contactSnap.exists(),
           },
         };
       } catch (err) {
@@ -380,7 +444,7 @@ export function useSiteContent({
         setLoading(false);
       }
     },
-    [enabled, includeHidden, includeMessages]
+    [enabled, includeHidden]
   );
 
   useEffect(() => {
@@ -391,6 +455,10 @@ export function useSiteContent({
   useEffect(() => {
     applyThemeVariables(theme);
   }, [theme]);
+
+  useEffect(() => {
+    applyBrandingMetadata(branding);
+  }, [branding]);
 
   useEffect(() => {
     if (applySeo && ready) applySeoMetadata(content);
@@ -420,6 +488,12 @@ export function useSiteContent({
     setTheme,
     content,
     setContent,
+    branding,
+    setBranding,
+    resume,
+    setResume,
+    contactEmail,
+    setContactEmail,
     projects,
     setProjects,
     skills,
@@ -428,8 +502,6 @@ export function useSiteContent({
     setExperience,
     services,
     setServices,
-    messages,
-    setMessages,
     existsFlags,
     ready,
     loading,

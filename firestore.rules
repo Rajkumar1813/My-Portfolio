@@ -44,20 +44,20 @@ service cloud.firestore {
 
     match /contactSubmissions/{id} {
       allow read, update, delete: if isAdmin();
-      allow create: if request.resource.data.keys().hasOnly(['name', 'email', 'subject', 'message', 'createdAt', 'status', 'read'])
+      allow create: if request.resource.data.keys().hasOnly(['name', 'email', 'subject', 'message', 'status', 'createdAt'])
+        && request.resource.data.keys().hasAll(['name', 'email', 'subject', 'message', 'status', 'createdAt'])
         && request.resource.data.name is string
-        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() >= 1
         && request.resource.data.name.size() <= 100
         && request.resource.data.email is string
-        && request.resource.data.email.size() >= 5
+        && request.resource.data.email.size() >= 3
         && request.resource.data.email.size() <= 200
         && request.resource.data.subject is string
         && request.resource.data.subject.size() <= 200
         && request.resource.data.message is string
-        && request.resource.data.message.size() > 0
+        && request.resource.data.message.size() >= 1
         && request.resource.data.message.size() <= 5000
         && request.resource.data.status == 'new'
-        && request.resource.data.read == false
         && request.resource.data.createdAt == request.time;
     }
   }

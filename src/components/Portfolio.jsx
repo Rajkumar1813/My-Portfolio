@@ -1,8 +1,12 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { motion, useScroll } from 'framer-motion';
+import { motion, useReducedMotion, useScroll } from 'framer-motion';
 import {
   ArrowDown,
   ArrowUpRight,
+  Check,
+  Copy,
+  Download,
+  FileText,
   Github,
   Globe,
   Instagram,
@@ -17,9 +21,33 @@ import {
 } from 'lucide-react';
 import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
 import { db, firebaseReady } from '../lib/firebase';
+import BrandMark from './BrandMark';
 import PortraitFallback from './PortraitFallback';
 import ProjectsGallery from './ProjectsGallery';
+import SkillsCarousel from './SkillsCarousel';
+import TypeWriter from './TypeWriter';
 import { normalizeExternalUrl, useSiteContent } from '../hooks/useSiteContent';
+
+const CONTACT_THROTTLE_KEY = 'rajkumar-contact-last-sent';
+const CONTACT_THROTTLE_MS = 60 * 1000;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function readLastContactTime() {
+  try {
+    const raw = localStorage.getItem(CONTACT_THROTTLE_KEY);
+    return raw ? Number(raw) || 0 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeLastContactTime(ts) {
+  try {
+    localStorage.setItem(CONTACT_THROTTLE_KEY, String(ts));
+  } catch {
+    // Ignore storage errors in private mode
+  }
+}
 
 const HeroScene3D = lazy(() => import('./HeroScene3D'));
 
@@ -66,31 +94,60 @@ function useShouldUseStaticFallback() {
   return useFallback;
 }
 
+function realText(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return '';
+  return /^\[[\s\S]*\]$/.test(s) ? '' : s;
+}
+
 function SectionHeading({ heading, accent, subtext }) {
+  const cleanHeading = realText(heading);
+  const cleanAccent = realText(accent);
+  const cleanSubtext = realText(subtext);
   return (
     <div className="section-heading">
       <h2>
-        {heading}
-        {accent && <span className="heading-accent"> {accent}</span>}
+        {cleanHeading}
+        {cleanAccent && <span className="heading-accent"> {cleanAccent}</span>}
       </h2>
-      {subtext && <p>{subtext}</p>}
+      {cleanSubtext && <p>{cleanSubtext}</p>}
     </div>
   );
 }
 
 export default function Portfolio({ loaderDone = true, siteData: externalSiteData }) {
   const internalSiteData = useSiteContent({ enabled: !externalSiteData });
-  const { profile, theme, content, projects, skills, experience, services, ready } =
-    externalSiteData || internalSiteData;
+  const {
+    profile,
+    theme,
+    content,
+    branding,
+    resume,
+    contactEmail,
+    projects,
+    skills,
+    experience,
+    services,
+    ready,
+  } = externalSiteData || internalSiteData;
 
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [form, setForm] = useState({ name: '', email: '', subject: '', message: '' });
+  const [form, setForm] = useState({ name: '', email: '', subject: '', message: '', honeypot: '' });
   const [sending, setSending] = useState(false);
   const [status, setStatus] = useState('');
+  const [copiedToast, setCopiedToast] = useState(false);
   const [heroInView, setHeroInView] = useState(true);
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const heroRef = useRef(null);
   const useStaticFallback = useShouldUseStaticFallback();
+  const prefersReducedMotion = useReducedMotion();
 
   const { scrollYProgress: heroScrollProgress } = useScroll({
     target: heroRef,
@@ -108,15 +165,64 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
     return () => observer.disconnect();
   }, []);
 
-  const showAbout = Boolean(
-    profile.about || content.aboutHeading || content.aboutHeadingAccent || content.aboutSubtext
-  );
+  const heroAvailability = realText(content.availabilityText);
+  const heroOutline = realText(content.outlineWord);
+  const heroEyebrow = realText(content.heroEyebrowPrefix);
+  const profileRole = realText(profile.role);
+  const heroRoles = useMemo(() => {
+    const seen = new Set();
+    const list = [];
+    const addRole = (val) => {
+      const clean = realText(val);
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      list.push(clean);
+    };
+    addRole(profileRole);
+    if (Array.isArray(profile.roles)) {
+      profile.roles.forEach(addRole);
+    }
+    return list;
+  }, [profileRole, profile.roles]);
+  const profileIntro = realText(profile.intro);
+  const profileAbout = realText(profile.about);
+  const aboutHeading = realText(content.aboutHeading);
+  const aboutHeadingAccent = realText(content.aboutHeadingAccent);
+  const aboutSubtext = realText(content.aboutSubtext);
+  const floatTagTop = realText(content.floatTagTop);
+  const floatTagBottom = realText(content.floatTagBottom);
+  const contactHeading = realText(content.contactHeading);
+  const contactHeadingAccent = realText(content.contactHeadingAccent);
+  const contactBlurb = realText(content.contactBlurb);
+  const footerText = realText(content.footerText);
+
+  const socialLinks = useMemo(() => {
+    const iconMap = {
+      github: Github,
+      linkedin: Linkedin,
+      instagram: Instagram,
+      x: Twitter,
+      twitter: Twitter,
+      youtube: Youtube,
+      website: Globe,
+    };
+    return (content.socialLinks || [])
+      .map((item) => {
+        const href = normalizeExternalUrl(item.url);
+        if (!href) return null;
+        const Icon = iconMap[(item.platform || 'website').toLowerCase()] || Globe;
+        return { id: item.id || href, href, label: item.label || item.platform || 'Link', Icon };
+      })
+      .filter(Boolean);
+  }, [content.socialLinks]);
+
+  const showAbout = Boolean(profileAbout || aboutHeading || aboutHeadingAccent || aboutSubtext);
   const showSkills = skills.length > 0;
   const showExperience = experience.length > 0;
   const showServices = services.length > 0;
   const showProjects = projects.length > 0 || Boolean(content.showProjectsWhenEmpty);
   const showContact = Boolean(
-    content.contactEmail || content.contactHeading || content.contactHeadingAccent || content.contactBlurb
+    contactEmail || contactHeading || contactHeadingAccent || contactBlurb || socialLinks.length > 0
   );
 
   const navItems = useMemo(() => {
@@ -145,36 +251,80 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
     content.navContact,
   ]);
 
-  const socialLinks = useMemo(() => {
-    const iconMap = {
-      github: Github,
-      linkedin: Linkedin,
-      instagram: Instagram,
-      x: Twitter,
-      twitter: Twitter,
-      youtube: Youtube,
-      website: Globe,
-    };
-    return (content.socialLinks || [])
-      .map((item) => {
-        const href = normalizeExternalUrl(item.url);
-        if (!href) return null;
-        const Icon = iconMap[(item.platform || 'website').toLowerCase()] || Globe;
-        return { id: item.id || href, href, label: item.label || item.platform || 'Link', Icon };
-      })
-      .filter(Boolean);
-  }, [content.socialLinks]);
+  const handleEmailClick = () => {
+    if (!contactEmail) return;
+    // Note: Building mailto only on click blocks casual HTML scrapers, though a motivated
+    // client still receives the email field from Firestore.
+    window.location.href = `mailto:${contactEmail}`;
+  };
+
+  const handleCopyEmail = async () => {
+    if (!contactEmail) return;
+    // Note: Copying without rendering text only deters casual HTML scrapers, not network inspection.
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(contactEmail);
+      } else {
+        const tmp = document.createElement('textarea');
+        tmp.value = contactEmail;
+        tmp.setAttribute('readonly', '');
+        tmp.style.position = 'fixed';
+        tmp.style.opacity = '0';
+        document.body.appendChild(tmp);
+        tmp.select();
+        document.execCommand('copy');
+        document.body.removeChild(tmp);
+      }
+      setCopiedToast(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedToast(false), 2400);
+    } catch {
+      setStatus('Could not copy email to clipboard.');
+    }
+  };
 
   const sendMessage = async (e) => {
     e.preventDefault();
     if (sending) return;
 
+    // Silently ignore bot submissions that fill the hidden honeypot field
+    if (form.honeypot.trim()) {
+      setStatus(content.contactFormSuccessText);
+      setForm({ name: '', email: '', subject: '', message: '', honeypot: '' });
+      return;
+    }
+
     const cleanName = form.name.trim();
     const cleanEmail = form.email.trim();
-    const cleanSubject = form.subject.trim().slice(0, 200);
+    const cleanSubject = form.subject.trim();
     const cleanMessage = form.message.trim();
 
-    if (!cleanName || !cleanEmail || !cleanMessage) {
+    if (!cleanName || cleanName.length > 100) {
+      setStatus('Please enter your name (1–100 characters).');
+      return;
+    }
+    if (!cleanEmail || cleanEmail.length < 3 || cleanEmail.length > 200 || !EMAIL_RE.test(cleanEmail)) {
+      setStatus('Please enter a valid email address.');
+      return;
+    }
+    if (cleanSubject.length > 200) {
+      setStatus('Subject must be 200 characters or fewer.');
+      return;
+    }
+    if (!cleanMessage || cleanMessage.length > 5000) {
+      setStatus('Please enter a message (1–5000 characters).');
+      return;
+    }
+
+    const lastSent = readLastContactTime();
+    const elapsed = Date.now() - lastSent;
+    if (lastSent > 0 && elapsed < CONTACT_THROTTLE_MS) {
+      const waitSec = Math.ceil((CONTACT_THROTTLE_MS - elapsed) / 1000);
+      setStatus(`Please wait ${waitSec}s before sending another message.`);
+      return;
+    }
+
+    if (!firebaseReady || !db) {
       setStatus(content.contactFormErrorText);
       return;
     }
@@ -182,69 +332,46 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
     setSending(true);
     setStatus(content.contactFormSendingText);
 
-    const base = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
-    let apiHandled = false;
+    try {
+      await addDoc(collection(db, 'contactSubmissions'), {
+        name: cleanName,
+        email: cleanEmail,
+        subject: cleanSubject,
+        message: cleanMessage,
+        status: 'new',
+        createdAt: serverTimestamp(),
+      });
 
-    if (base) {
-      try {
-        const res = await fetch(`${base}/api/contact`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: cleanName,
-            email: cleanEmail,
-            subject: cleanSubject,
-            message: cleanMessage,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok) {
-          apiHandled = true;
-        } else if (res.status !== 503 && res.status !== 404) {
-          setStatus(data.error || content.contactFormErrorText);
-          setSending(false);
-          return;
-        }
-      } catch {
-        // Network / offline API falls through to Firestore direct submission below
-      }
+      writeLastContactTime(Date.now());
+      setStatus(content.contactFormSuccessText);
+      setForm({ name: '', email: '', subject: '', message: '', honeypot: '' });
+    } catch (err) {
+      console.error('[Contact] Failed to submit message:', err);
+      setStatus(content.contactFormErrorText);
+    } finally {
+      setSending(false);
     }
+  };
 
-    if (!apiHandled) {
-      if (!firebaseReady || !db) {
-        setStatus(
-          content.contactEmail
-            ? `${content.contactFormErrorText} (${content.contactEmail})`
-            : content.contactFormErrorText
-        );
-        setSending(false);
-        return;
-      }
+  const hasResume = Boolean(resume?.resumeUrl);
 
-      try {
-        await addDoc(collection(db, 'contactSubmissions'), {
-          name: cleanName.slice(0, 100),
-          email: cleanEmail.slice(0, 200),
-          subject: cleanSubject,
-          message: cleanMessage.slice(0, 5000),
-          createdAt: serverTimestamp(),
-          status: 'new',
-          read: false,
-        });
-      } catch {
-        setStatus(
-          content.contactEmail
-            ? `${content.contactFormErrorText} (${content.contactEmail})`
-            : content.contactFormErrorText
-        );
-        setSending(false);
-        return;
-      }
+  const handleDownloadResume = async () => {
+    if (!resume?.resumeUrl) return;
+    try {
+      const res = await fetch(resume.resumeUrl);
+      if (!res.ok) throw new Error('Download failed');
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = resume.resumeName || 'resume.pdf';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    } catch {
+      window.open(resume.resumeUrl, '_blank', 'noopener,noreferrer');
     }
-
-    setStatus(content.contactFormSuccessText);
-    setForm({ name: '', email: '', subject: '', message: '' });
-    setSending(false);
   };
 
   const fallbackNode = <PortraitFallback photo={profile.photoUrl} name={profile.name} />;
@@ -264,7 +391,7 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
       </a>
       <header className="site-header">
         <a className="wordmark" href="#home">
-          {content.brandMark}<span>.</span>
+          <BrandMark logoUrl={branding.logoUrl} brandMark={content.brandMark} alt={profile.name} />
         </a>
         <nav className={mobileOpen ? 'nav-open' : ''}>
           {navItems.map((item) => (
@@ -272,6 +399,16 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
               {item.label}
             </a>
           ))}
+          {hasResume && (
+            <a
+              href={resume.resumeUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => setMobileOpen(false)}
+            >
+              Resume
+            </a>
+          )}
           {showContact && content.navCtaText && (
             <a className="nav-cta" href="#contact" onClick={() => setMobileOpen(false)}>
               {content.navCtaText} <ArrowUpRight size={14} />
@@ -289,21 +426,21 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
 
       <section className="hero" id="home" ref={heroRef}>
         <div className="hero-rails" aria-hidden="true" />
-        {content.availabilityEnabled && content.availabilityText && (
+        {content.availabilityEnabled && heroAvailability && (
           <div className="hero-kicker">
-            <span className="status-square" /> {content.availabilityText}
+            <span className="status-square" /> {heroAvailability}
           </div>
         )}
 
         <div className="hero-name-wrap">
           <motion.h1
-            initial={{ opacity: 0, y: 24 }}
-            animate={loaderDone ? { opacity: 1, y: 0 } : { opacity: 0, y: 24 }}
+            initial={prefersReducedMotion ? false : { opacity: 0, y: 24 }}
+            animate={loaderDone || prefersReducedMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: 24 }}
             transition={{ duration: 0.7, delay: 0.06, ease: [0.22, 1, 0.36, 1] }}
           >
             {profile.name.toUpperCase()}
           </motion.h1>
-          {content.outlineWord && <span className="name-outline">{content.outlineWord}</span>}
+          {heroOutline && <span className="name-outline">{heroOutline}</span>}
         </div>
 
         {useStaticFallback ? (
@@ -321,16 +458,16 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
           </Suspense>
         )}
 
-        {(content.floatTagTop || content.floatTagBottom) && (
+        {(floatTagTop || floatTagBottom) && (
           <div className="hero-tags-layer" aria-hidden="true">
-            {content.floatTagTop && (
+            {floatTagTop && (
               <div className="float-tag tag-top">
-                <Code2 size={13} /> {content.floatTagTop}
+                <Code2 size={13} /> {floatTagTop}
               </div>
             )}
-            {content.floatTagBottom && (
+            {floatTagBottom && (
               <div className="float-tag tag-bottom">
-                <Sparkles size={13} /> {content.floatTagBottom}
+                <Sparkles size={13} /> {floatTagBottom}
               </div>
             )}
           </div>
@@ -338,18 +475,52 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
 
         <motion.div
           className="hero-copy"
-          initial={{ opacity: 0, y: 18 }}
-          animate={loaderDone ? { opacity: 1, y: 0 } : { opacity: 0, y: 18 }}
+          initial={prefersReducedMotion ? false : { opacity: 0, y: 18 }}
+          animate={loaderDone || prefersReducedMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: 18 }}
           transition={{ delay: 0.18, duration: 0.65, ease: [0.22, 1, 0.36, 1] }}
         >
-          {content.heroEyebrowPrefix && <p className="eyebrow">{content.heroEyebrowPrefix}</p>}
-          <h2>{profile.role}</h2>
-          <p>{profile.intro}</p>
+          {heroEyebrow && <p className="eyebrow">{heroEyebrow}</p>}
+          {heroRoles.length > 0 && (
+            <TypeWriter
+              as="h2"
+              texts={heroRoles}
+              speed={55}
+              deleteSpeed={32}
+              delay={220}
+              pauseAfter={2200}
+              cursor
+              loop={heroRoles.length > 1}
+              active={loaderDone}
+              hideCursorOnComplete={false}
+            />
+          )}
+          {profileIntro && <p>{profileIntro}</p>}
           <div className="hero-actions">
             {showProjects && content.heroPrimaryCta && (
               <a className="button button-light" href="#projects">
                 {content.heroPrimaryCta} <ArrowUpRight size={15} />
               </a>
+            )}
+            {hasResume && (
+              <div className="hero-resume-group">
+                <a
+                  className="button button-ghost"
+                  href={resume.resumeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <FileText size={15} /> Resume
+                </a>
+                <button
+                  type="button"
+                  className="button button-ghost"
+                  onClick={handleDownloadResume}
+                  aria-label="Download resume PDF"
+                  title="Download PDF"
+                >
+                  <Download size={15} />
+                </button>
+              </div>
             )}
             {showContact && content.heroSecondaryCta && (
               <a className="text-link" href="#contact">
@@ -371,21 +542,25 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
         <section className="section about-section" id="about">
           <div className="section-grid">
             <div className="section-rail">
-              {content.aboutLabel && <span className="section-label">{content.aboutLabel}</span>}
+              {realText(content.aboutLabel) && (
+                <span className="section-label">{realText(content.aboutLabel)}</span>
+              )}
             </div>
             <div className="section-body about-layout">
-              <h2>
-                {content.aboutHeading}
-                {content.aboutHeadingAccent && (
-                  <span className="heading-accent"> {content.aboutHeadingAccent}</span>
-                )}
-              </h2>
+              {(aboutHeading || aboutHeadingAccent) && (
+                <h2>
+                  {aboutHeading}
+                  {aboutHeadingAccent && (
+                    <span className="heading-accent"> {aboutHeadingAccent}</span>
+                  )}
+                </h2>
+              )}
               <div className="about-copy">
-                {profile.about && <p>{profile.about}</p>}
-                {content.aboutSubtext && <p className="muted">{content.aboutSubtext}</p>}
-                {showContact && content.aboutLinkText && (
+                {profileAbout && <p>{profileAbout}</p>}
+                {aboutSubtext && <p className="muted">{aboutSubtext}</p>}
+                {showContact && realText(content.aboutLinkText) && (
                   <a className="under-link" href="#contact">
-                    {content.aboutLinkText} <ArrowUpRight size={15} />
+                    {realText(content.aboutLinkText)} <ArrowUpRight size={15} />
                   </a>
                 )}
               </div>
@@ -395,31 +570,7 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
       )}
 
       {showSkills && (
-        <section className="section skills-section" id="skills">
-          <div className="section-grid">
-            <div className="section-rail">
-              {content.skillsLabel && <span className="section-label">{content.skillsLabel}</span>}
-            </div>
-            <div className="section-body">
-              <SectionHeading
-                heading={content.skillsHeading}
-                accent={content.skillsHeadingAccent}
-                subtext={content.skillsSubtext}
-              />
-              <div className="skills-grid">
-                {skills.map((s, i) => (
-                  <div className="skill-card" key={s.id || s.name}>
-                    <span>{String(i + 1).padStart(2, '0')}</span>
-                    <strong>
-                      {s.icon ? `${s.icon} ` : ''}{s.name}
-                      {s.level ? <small className="skill-level-pill">{s.level}</small> : null}
-                    </strong>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </section>
+        <SkillsCarousel skills={skills} content={content} loaderDone={loaderDone} />
       )}
 
       {showExperience && (
@@ -499,17 +650,33 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
             </div>
             <div className="section-body contact-layout">
               <div className="contact-info">
-                <h2>
-                  {content.contactHeading}
-                  {content.contactHeadingAccent && (
-                    <span className="heading-accent"> {content.contactHeadingAccent}</span>
-                  )}
-                </h2>
-                {content.contactBlurb && <p>{content.contactBlurb}</p>}
-                {content.contactEmail && (
-                  <a className="email-link" href={`mailto:${content.contactEmail}`}>
-                    <Mail size={16} /> {content.contactEmail} <ArrowUpRight size={15} />
-                  </a>
+                {(contactHeading || contactHeadingAccent) && (
+                  <h2>
+                    {contactHeading}
+                    {contactHeadingAccent && (
+                      <span className="heading-accent"> {contactHeadingAccent}</span>
+                    )}
+                  </h2>
+                )}
+                {contactBlurb && <p>{contactBlurb}</p>}
+                {contactEmail && (
+                  <div className="contact-email-actions">
+                    <button
+                      type="button"
+                      className="button button-ghost"
+                      onClick={handleEmailClick}
+                    >
+                      <Mail size={15} /> Email me
+                    </button>
+                    <button
+                      type="button"
+                      className="button button-ghost"
+                      onClick={handleCopyEmail}
+                    >
+                      {copiedToast ? <Check size={15} /> : <Copy size={15} />}
+                      {copiedToast ? 'Copied' : 'Copy email'}
+                    </button>
+                  </div>
                 )}
                 {socialLinks.length > 0 && (
                   <div className="socials">
@@ -522,13 +689,28 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
                 )}
               </div>
               <form className="contact-form" onSubmit={sendMessage}>
+                <div className="honeypot-field" aria-hidden="true">
+                  <label>
+                    Company
+                    <input
+                      type="text"
+                      name="company"
+                      tabIndex={-1}
+                      autoComplete="off"
+                      value={form.honeypot}
+                      onChange={(e) => setForm({ ...form, honeypot: e.target.value })}
+                    />
+                  </label>
+                </div>
                 <label>
                   {content.contactFormNameLabel}
                   <input
                     required
+                    maxLength={100}
                     value={form.name}
                     onChange={(e) => setForm({ ...form, name: e.target.value })}
                     placeholder={content.contactFormNamePlaceholder}
+                    disabled={sending}
                   />
                 </label>
                 <label>
@@ -536,17 +718,21 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
                   <input
                     required
                     type="email"
+                    maxLength={200}
                     value={form.email}
                     onChange={(e) => setForm({ ...form, email: e.target.value })}
                     placeholder={content.contactFormEmailPlaceholder}
+                    disabled={sending}
                   />
                 </label>
                 <label>
                   {content.contactFormSubjectLabel}
                   <input
+                    maxLength={200}
                     value={form.subject}
                     onChange={(e) => setForm({ ...form, subject: e.target.value })}
                     placeholder={content.contactFormSubjectPlaceholder}
+                    disabled={sending}
                   />
                 </label>
                 <label>
@@ -554,28 +740,40 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
                   <textarea
                     required
                     rows="4"
+                    maxLength={5000}
                     value={form.message}
                     onChange={(e) => setForm({ ...form, message: e.target.value })}
                     placeholder={content.contactFormMessagePlaceholder}
+                    disabled={sending}
                   />
                 </label>
                 <button className="button button-light" type="submit" disabled={sending}>
                   {sending ? content.contactFormSendingText : content.contactFormSubmitText}{' '}
                   <ArrowUpRight size={15} />
                 </button>
-                {status && <p className="form-status">{status}</p>}
+                {status && (
+                  <p className="form-status" role="status" aria-live="polite">
+                    {status}
+                  </p>
+                )}
               </form>
             </div>
           </div>
         </section>
       )}
 
+      {copiedToast && (
+        <div className="public-toast" role="status" aria-live="polite">
+          <Check size={15} /> Copied
+        </div>
+      )}
+
       <footer className="site-footer">
         <a className="wordmark" href="#home">
-          {content.brandMark}<span>.</span>
+          <BrandMark logoUrl={branding.logoUrl} brandMark={content.brandMark} alt={profile.name} />
         </a>
-        {content.footerText && <span>{content.footerText}</span>}
-        {content.backToTopText && <a href="#home">{content.backToTopText}</a>}
+        {footerText && <span>{footerText}</span>}
+        {realText(content.backToTopText) && <a href="#home">{realText(content.backToTopText)}</a>}
         <span>© {new Date().getFullYear()}</span>
       </footer>
     </main>
