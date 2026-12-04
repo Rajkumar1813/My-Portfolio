@@ -6,6 +6,7 @@ export default function Loader({
   onSkip,
   caption = '',
   waitingForData = false,
+  logoUrl = '',
 }) {
   const [scope, animate] = useAnimate();
   const prefersReducedMotion = useReducedMotion();
@@ -53,16 +54,21 @@ export default function Loader({
         await new Promise((resolve) => setTimeout(resolve, 260));
         if (cancelled) return;
 
-        // 3. The exact "<" and ">" glyphs slide apart horizontally; "/" stays centered
+        // 3. The exact "<" and ">" glyphs slide apart horizontally (scaled cleanly to viewport width)
+        const spread =
+          typeof window !== 'undefined'
+            ? Math.round(Math.min(78, Math.max(38, window.innerWidth * 0.085)))
+            : 68;
+
         await Promise.all([
           animate(
             '[data-glyph="left"]',
-            { x: -72, opacity: 0.35 },
+            { x: -spread, opacity: 0.35 },
             { duration: 0.45, ease: [0.76, 0, 0.24, 1] }
           ),
           animate(
             '[data-glyph="right"]',
-            { x: 72, opacity: 0.35 },
+            { x: spread, opacity: 0.35 },
             { duration: 0.45, ease: [0.76, 0, 0.24, 1] }
           ),
           animate(
@@ -74,15 +80,16 @@ export default function Loader({
         if (cancelled) return;
 
         // 4. Brackets fade away while the center "/" zooms toward the camera to fill the screen
+        const outSpread = Math.round(spread * 1.55);
         const finalAnimations = [
           animate(
             '[data-glyph="left"]',
-            { x: -110, opacity: 0 },
+            { x: -outSpread, opacity: 0 },
             { duration: 0.3, ease: 'easeIn' }
           ),
           animate(
             '[data-glyph="right"]',
-            { x: 110, opacity: 0 },
+            { x: outSpread, opacity: 0 },
             { duration: 0.3, ease: 'easeIn' }
           ),
           animate(
@@ -166,6 +173,15 @@ export default function Loader({
           &gt;
         </span>
       </div>
+
+      {logoUrl ? (
+        <img
+          src={logoUrl}
+          alt=""
+          className="loader-brand-logo"
+          aria-hidden="true"
+        />
+      ) : null}
 
       {captionText ? (
         <div className="loader-caption mono" data-loader-caption>

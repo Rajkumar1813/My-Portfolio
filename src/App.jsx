@@ -128,6 +128,7 @@ function Home() {
             onSkip={handleSkip}
             caption={siteData.content.loaderCaption}
             waitingForData={animDone && !assetsReady}
+            logoUrl={siteData.branding.logoUrl}
           />
         )}
       </AnimatePresence>

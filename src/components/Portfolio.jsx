@@ -63,35 +63,38 @@ function canUseWebGL() {
   }
 }
 
-function useShouldUseStaticFallback() {
-  const [useFallback, setUseFallback] = useState(true);
+function useHeroEnvironment() {
+  const [env, setEnv] = useState({ useFallback: true, isCompact: false });
 
   useEffect(() => {
     const reducedMotionMQ = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const mobileMQ = window.matchMedia('(max-width: 640px)');
+    const compactMQ = window.matchMedia('(max-width: 768px)');
 
     const evaluate = () => {
       const reducedMotion = reducedMotionMQ.matches;
-      const isMobileViewport = mobileMQ.matches;
+      const isCompact = compactMQ.matches;
       const cores = navigator.hardwareConcurrency || 4;
       const memory = navigator.deviceMemory || 4;
       const saveData = Boolean(navigator.connection?.saveData);
       const isLowEnd = cores <= 2 || memory <= 2 || saveData;
       const hasWebGL = canUseWebGL();
 
-      setUseFallback(reducedMotion || isMobileViewport || isLowEnd || !hasWebGL);
+      setEnv({
+        useFallback: reducedMotion || isLowEnd || !hasWebGL,
+        isCompact,
+      });
     };
 
     evaluate();
     reducedMotionMQ.addEventListener('change', evaluate);
-    mobileMQ.addEventListener('change', evaluate);
+    compactMQ.addEventListener('change', evaluate);
     return () => {
       reducedMotionMQ.removeEventListener('change', evaluate);
-      mobileMQ.removeEventListener('change', evaluate);
+      compactMQ.removeEventListener('change', evaluate);
     };
   }, []);
 
-  return useFallback;
+  return env;
 }
 
 function realText(value) {
@@ -135,6 +138,7 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
   const [form, setForm] = useState({ name: '', email: '', subject: '', message: '', honeypot: '' });
   const [sending, setSending] = useState(false);
   const [status, setStatus] = useState('');
+  const [statusType, setStatusType] = useState('info');
   const [copiedToast, setCopiedToast] = useState(false);
   const [heroInView, setHeroInView] = useState(true);
   const copyTimerRef = useRef(null);
@@ -146,7 +150,7 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
   }, []);
 
   const heroRef = useRef(null);
-  const useStaticFallback = useShouldUseStaticFallback();
+  const { useFallback: useStaticFallback, isCompact: isCompactHero } = useHeroEnvironment();
   const prefersReducedMotion = useReducedMotion();
 
   const { scrollYProgress: heroScrollProgress } = useScroll({
@@ -168,22 +172,38 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
   const heroAvailability = realText(content.availabilityText);
   const heroOutline = realText(content.outlineWord);
   const heroEyebrow = realText(content.heroEyebrowPrefix);
+  const profileLocation = realText(profile.location);
   const profileRole = realText(profile.role);
-  const heroRoles = useMemo(() => {
+  const skillNames = useMemo(
+    () => (Array.isArray(skills) ? skills.map((s) => realText(s.name)).filter(Boolean) : []),
+    [skills]
+  );
+  const heroTypingItems = useMemo(() => {
     const seen = new Set();
     const list = [];
-    const addRole = (val) => {
+    const addItem = (val) => {
       const clean = realText(val);
       if (!clean || seen.has(clean)) return;
       seen.add(clean);
       list.push(clean);
     };
-    addRole(profileRole);
+    addItem(profileRole);
     if (Array.isArray(profile.roles)) {
-      profile.roles.forEach(addRole);
+      profile.roles.forEach(addItem);
     }
+    skillNames.forEach(addItem);
     return list;
-  }, [profileRole, profile.roles]);
+  }, [profileRole, skillNames, profile.roles]);
+  const heroAriaLabel = useMemo(() => {
+    if (!profileRole) return skillNames.slice(0, 5).join(', ');
+    if (skillNames.length === 0) return profileRole;
+    const preview = skillNames.slice(0, 5).join(', ');
+    const suffix = skillNames.length > 5 ? ', and more' : '';
+    return `${profileRole} — ${preview}${suffix}`;
+  }, [profileRole, skillNames]);
+  const heroTypingSpeed = Math.min(300, Math.max(15, Number(content.heroTypingSpeed) || 65));
+  const heroDeleteSpeed = Math.min(200, Math.max(10, Number(content.heroDeleteSpeed) || 35));
+  const heroTypingPause = Math.min(8000, Math.max(300, Number(content.heroTypingPause) || 1500));
   const profileIntro = realText(profile.intro);
   const profileAbout = realText(profile.about);
   const aboutHeading = realText(content.aboutHeading);
@@ -289,6 +309,7 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
 
     // Silently ignore bot submissions that fill the hidden honeypot field
     if (form.honeypot.trim()) {
+      setStatusType('info');
       setStatus(content.contactFormSuccessText);
       setForm({ name: '', email: '', subject: '', message: '', honeypot: '' });
       return;
@@ -300,54 +321,74 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
     const cleanMessage = form.message.trim();
 
     if (!cleanName || cleanName.length > 100) {
+      setStatusType('error');
       setStatus('Please enter your name (1–100 characters).');
       return;
     }
     if (!cleanEmail || cleanEmail.length < 3 || cleanEmail.length > 200 || !EMAIL_RE.test(cleanEmail)) {
+      setStatusType('error');
       setStatus('Please enter a valid email address.');
       return;
     }
     if (cleanSubject.length > 200) {
+      setStatusType('error');
       setStatus('Subject must be 200 characters or fewer.');
       return;
     }
     if (!cleanMessage || cleanMessage.length > 5000) {
+      setStatusType('error');
       setStatus('Please enter a message (1–5000 characters).');
       return;
     }
 
     const lastSent = readLastContactTime();
     const elapsed = Date.now() - lastSent;
-    if (lastSent > 0 && elapsed < CONTACT_THROTTLE_MS) {
-      const waitSec = Math.ceil((CONTACT_THROTTLE_MS - elapsed) / 1000);
-      setStatus(`Please wait ${waitSec}s before sending another message.`);
+    if (lastSent > 0 && elapsed >= 0 && elapsed < CONTACT_THROTTLE_MS) {
+      const waitSec = Math.max(1, Math.min(60, Math.ceil((CONTACT_THROTTLE_MS - elapsed) / 1000)));
+      setStatusType('error');
+      setStatus(`Rate limit active: please wait ${waitSec}s before sending another message.`);
       return;
     }
 
     if (!firebaseReady || !db) {
-      setStatus(content.contactFormErrorText);
+      const msg = 'Firebase is not configured. Check VITE_FIREBASE_* environment variables.';
+      console.error('[Contact] Firebase unavailable:', msg);
+      setStatusType('error');
+      setStatus(`[firebase/unavailable] ${msg}`);
       return;
     }
 
     setSending(true);
+    setStatusType('info');
     setStatus(content.contactFormSendingText);
 
     try {
-      await addDoc(collection(db, 'contactSubmissions'), {
+      // Exact 6 keys required by firestore.rules contactSubmissions create rule
+      const payload = {
         name: cleanName,
         email: cleanEmail,
         subject: cleanSubject,
         message: cleanMessage,
         status: 'new',
         createdAt: serverTimestamp(),
-      });
+      };
+      await addDoc(collection(db, 'contactSubmissions'), payload);
 
       writeLastContactTime(Date.now());
-      setStatus(content.contactFormSuccessText);
+      setStatusType('info');
+      const successMessage =
+        !content.contactFormSuccessText ||
+        content.contactFormSuccessText === 'Sent. I will reply soon.'
+          ? 'Message sent'
+          : content.contactFormSuccessText;
+      setStatus(successMessage);
       setForm({ name: '', email: '', subject: '', message: '', honeypot: '' });
     } catch (err) {
-      console.error('[Contact] Failed to submit message:', err);
-      setStatus(content.contactFormErrorText);
+      const code = err?.code || 'unknown-error';
+      const detail = err?.message || content.contactFormErrorText;
+      console.error('[Contact] Failed to submit message:', code, detail, err);
+      setStatusType('error');
+      setStatus(`[${code}] ${detail}`);
     } finally {
       setSending(false);
     }
@@ -406,7 +447,7 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
               rel="noopener noreferrer"
               onClick={() => setMobileOpen(false)}
             >
-              Resume
+              {realText(content.resumeButtonText) || 'Resume'}
             </a>
           )}
           {showContact && content.navCtaText && (
@@ -426,37 +467,46 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
 
       <section className="hero" id="home" ref={heroRef}>
         <div className="hero-rails" aria-hidden="true" />
-        {content.availabilityEnabled && heroAvailability && (
+        {((content.availabilityEnabled && heroAvailability) || profileLocation) && (
           <div className="hero-kicker">
-            <span className="status-square" /> {heroAvailability}
+            {content.availabilityEnabled && heroAvailability && (
+              <span className="hero-availability">
+                <span className="status-square" /> {heroAvailability}
+              </span>
+            )}
+            {profileLocation && <span className="hero-location">{profileLocation}</span>}
           </div>
         )}
 
-        <div className="hero-name-wrap">
-          <motion.h1
-            initial={prefersReducedMotion ? false : { opacity: 0, y: 24 }}
-            animate={loaderDone || prefersReducedMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: 24 }}
-            transition={{ duration: 0.7, delay: 0.06, ease: [0.22, 1, 0.36, 1] }}
-          >
-            {profile.name.toUpperCase()}
-          </motion.h1>
-          {heroOutline && <span className="name-outline">{heroOutline}</span>}
-        </div>
+        <div className="hero-stage">
+          <div className="hero-name-wrap">
+            <motion.h1
+              initial={prefersReducedMotion ? false : { opacity: 0, y: 24 }}
+              animate={loaderDone || prefersReducedMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: 24 }}
+              transition={{ duration: 0.7, delay: 0.06, ease: [0.22, 1, 0.36, 1] }}
+            >
+              {profile.name.toUpperCase()}
+            </motion.h1>
+            {heroOutline && <span className="name-outline">{heroOutline}</span>}
+          </div>
 
-        {useStaticFallback ? (
-          fallbackNode
-        ) : (
-          <Suspense fallback={fallbackNode}>
-            <HeroScene3D
-              photoUrl={profile.photoUrl}
-              accentColor={theme.accent}
-              scrollProgress={heroScrollProgress}
-              loaderDone={loaderDone}
-              isInView={heroInView}
-              fallback={fallbackNode}
-            />
-          </Suspense>
-        )}
+          {useStaticFallback ? (
+            fallbackNode
+          ) : (
+            <Suspense fallback={fallbackNode}>
+              <HeroScene3D
+                photoUrl={profile.photoUrl}
+                accentColor={theme.accent}
+                paperColor={theme.secondary}
+                scrollProgress={heroScrollProgress}
+                loaderDone={loaderDone}
+                isInView={heroInView}
+                isCompact={isCompactHero}
+                fallback={fallbackNode}
+              />
+            </Suspense>
+          )}
+        </div>
 
         {(floatTagTop || floatTagBottom) && (
           <div className="hero-tags-layer" aria-hidden="true">
@@ -480,18 +530,19 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
           transition={{ delay: 0.18, duration: 0.65, ease: [0.22, 1, 0.36, 1] }}
         >
           {heroEyebrow && <p className="eyebrow">{heroEyebrow}</p>}
-          {heroRoles.length > 0 && (
+          {heroTypingItems.length > 0 && (
             <TypeWriter
               as="h2"
-              texts={heroRoles}
-              speed={55}
-              deleteSpeed={32}
+              texts={heroTypingItems}
+              speed={heroTypingSpeed}
+              deleteSpeed={heroDeleteSpeed}
               delay={220}
-              pauseAfter={2200}
+              pauseAfter={heroTypingPause}
               cursor
-              loop={heroRoles.length > 1}
+              loop={heroTypingItems.length > 1}
               active={loaderDone}
               hideCursorOnComplete={false}
+              ariaLabel={heroAriaLabel}
             />
           )}
           {profileIntro && <p>{profileIntro}</p>}
@@ -509,7 +560,7 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
                   target="_blank"
                   rel="noopener noreferrer"
                 >
-                  <FileText size={15} /> Resume
+                  <FileText size={15} /> {realText(content.resumeButtonText) || 'Resume'}
                 </a>
                 <button
                   type="button"
@@ -666,7 +717,7 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
                       className="button button-ghost"
                       onClick={handleEmailClick}
                     >
-                      <Mail size={15} /> Email me
+                      <Mail size={15} /> {realText(content.contactEmailBtnText) || 'Email me'}
                     </button>
                     <button
                       type="button"
@@ -674,7 +725,7 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
                       onClick={handleCopyEmail}
                     >
                       {copiedToast ? <Check size={15} /> : <Copy size={15} />}
-                      {copiedToast ? 'Copied' : 'Copy email'}
+                      {copiedToast ? 'Copied' : (realText(content.contactCopyBtnText) || 'Copy email')}
                     </button>
                   </div>
                 )}
@@ -752,7 +803,11 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
                   <ArrowUpRight size={15} />
                 </button>
                 {status && (
-                  <p className="form-status" role="status" aria-live="polite">
+                  <p
+                    className={`form-status ${statusType === 'error' ? 'is-error' : ''}`}
+                    role={statusType === 'error' ? 'alert' : 'status'}
+                    aria-live="polite"
+                  >
                     {status}
                   </p>
                 )}
@@ -773,6 +828,15 @@ export default function Portfolio({ loaderDone = true, siteData: externalSiteDat
           <BrandMark logoUrl={branding.logoUrl} brandMark={content.brandMark} alt={profile.name} />
         </a>
         {footerText && <span>{footerText}</span>}
+        {socialLinks.length > 0 && (
+          <div className="footer-socials" aria-label="Footer social links">
+            {socialLinks.map(({ id, href, label, Icon }) => (
+              <a key={id} href={href} target="_blank" rel="noopener noreferrer">
+                <Icon size={14} /> {label}
+              </a>
+            ))}
+          </div>
+        )}
         {realText(content.backToTopText) && <a href="#home">{realText(content.backToTopText)}</a>}
         <span>© {new Date().getFullYear()}</span>
       </footer>

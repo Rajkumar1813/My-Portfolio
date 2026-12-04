@@ -24,6 +24,17 @@ export default function TypeWriter({
   const inView = useInView(containerRef, { once: false, amount: 0.2 });
   const prefersReducedMotion = useReducedMotion();
 
+  const [pageVisible, setPageVisible] = useState(() =>
+    typeof document === 'undefined' ? true : !document.hidden
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onVisibility = () => setPageVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
   const items = useMemo(() => {
     const source =
       Array.isArray(texts) && texts.length > 0
@@ -41,13 +52,13 @@ export default function TypeWriter({
 
   const [itemIndex, setItemIndex] = useState(0);
   const [charCount, setCharCount] = useState(0);
-  const [phase, setPhase] = useState('idle'); // 'idle' | 'typing' | 'pausing' | 'deleting' | 'done'
+  const [phase, setPhase] = useState('idle'); // 'idle' | 'typing' | 'deleting' | 'done'
 
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
   const completedSignalRef = useRef(false);
 
-  // Reset typing state whenever source text, active gate, or resetKey changes
+  // Reset only when source list, active gate, or resetKey changes (NOT when tab visibility toggles)
   useEffect(() => {
     completedSignalRef.current = false;
 
@@ -71,25 +82,34 @@ export default function TypeWriter({
 
     setItemIndex(0);
     setCharCount(0);
-
-    if (delay > 0) {
-      setPhase('idle');
-      const delayTimer = setTimeout(() => setPhase('typing'), delay);
-      return () => clearTimeout(delayTimer);
-    }
-
-    setPhase('typing');
+    setPhase('idle');
     return undefined;
-  }, [shouldRun, prefersReducedMotion, itemsKey, primaryText, items.length, delay, resetKey]);
+  }, [shouldRun, prefersReducedMotion, itemsKey, primaryText, items.length, resetKey]);
 
-  // Step through characters, pauses, and optional multi-item cycling / looping
+  // Wait initial delay while tab is visible before starting typing
   useEffect(() => {
-    if (prefersReducedMotion || !shouldRun || items.length === 0) return undefined;
+    if (prefersReducedMotion || !shouldRun || !pageVisible || items.length === 0) {
+      return undefined;
+    }
+    if (phase !== 'idle') return undefined;
+
+    const timer = setTimeout(() => {
+      setPhase('typing');
+    }, Math.max(0, delay));
+    return () => clearTimeout(timer);
+  }, [prefersReducedMotion, shouldRun, pageVisible, items.length, phase, delay]);
+
+  // Step characters forward/backward; pauses seamlessly when tab is hidden and cleans up timers
+  useEffect(() => {
+    if (prefersReducedMotion || !shouldRun || !pageVisible || items.length === 0) {
+      return undefined;
+    }
     if (phase === 'idle' || phase === 'done') return undefined;
 
-    const currentTarget = items[itemIndex] || '';
-    const hasMoreItems = itemIndex < items.length - 1;
-    const shouldCycleNext = hasMoreItems || loop;
+    const safeIndex = Math.min(itemIndex, items.length - 1);
+    const currentTarget = items[safeIndex] || '';
+    const hasMoreItems = safeIndex < items.length - 1;
+    const shouldCycleNext = hasMoreItems || (loop && items.length > 1) || (loop && items.length === 1);
 
     if (phase === 'typing') {
       if (charCount < currentTarget.length) {
@@ -122,7 +142,7 @@ export default function TypeWriter({
         return () => clearTimeout(timer);
       }
 
-      const nextIdx = (itemIndex + 1) % items.length;
+      const nextIdx = (safeIndex + 1) % items.length;
       setItemIndex(nextIdx);
       setPhase('typing');
     }
@@ -131,6 +151,7 @@ export default function TypeWriter({
   }, [
     prefersReducedMotion,
     shouldRun,
+    pageVisible,
     items,
     itemIndex,
     charCount,
@@ -143,7 +164,8 @@ export default function TypeWriter({
 
   if (items.length === 0) return null;
 
-  const currentText = items[itemIndex] || primaryText;
+  const safeIndex = Math.min(itemIndex, items.length - 1);
+  const currentText = items[safeIndex] || primaryText;
   const visibleText = prefersReducedMotion
     ? primaryText
     : !shouldRun && showStaticWhenInactive
@@ -160,9 +182,10 @@ export default function TypeWriter({
       ref={containerRef}
       className={`tw-root ${className}`.trim()}
       aria-label={resolvedAriaLabel || undefined}
+      aria-live="off"
     >
       <span className="sr-only">{resolvedAriaLabel}</span>
-      {/* Invisible overlay of all candidate texts reserves both width and max wrapped height */}
+      {/* Invisible overlay of all candidate strings reserves fixed height and width */}
       <span className="tw-reserve" aria-hidden="true">
         {items.map((candidate, idx) => (
           <span className="tw-reserve-item" key={`${idx}-${candidate}`}>

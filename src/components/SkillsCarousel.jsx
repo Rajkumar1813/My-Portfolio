@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { motion, useMotionValueEvent, useScroll } from 'framer-motion';
+import { motion, useMotionValueEvent, useReducedMotion, useScroll } from 'framer-motion';
 import TypeWriter from './TypeWriter';
+import { isAssetUrl } from '../lib/uploadFile';
 
 function cx(...parts) {
   return parts.filter(Boolean).join(' ');
@@ -10,44 +11,36 @@ function padTwo(n) {
   return String(n).padStart(2, '0');
 }
 
-function useSkillsMode() {
-  const [mode, setMode] = useState(() => {
-    if (typeof window === 'undefined') return 'desktop';
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return 'reduced';
-    if (window.matchMedia('(max-width: 768px)').matches) return 'mobile';
-    return 'desktop';
-  });
-
-  useEffect(() => {
-    const reducedMQ = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const mobileMQ = window.matchMedia('(max-width: 768px)');
-
-    const update = () => {
-      if (reducedMQ.matches) setMode('reduced');
-      else if (mobileMQ.matches) setMode('mobile');
-      else setMode('desktop');
-    };
-
-    update();
-    reducedMQ.addEventListener('change', update);
-    mobileMQ.addEventListener('change', update);
-    return () => {
-      reducedMQ.removeEventListener('change', update);
-      mobileMQ.removeEventListener('change', update);
-    };
-  }, []);
-
-  return mode;
-}
-
-function DesktopSkillsCarousel({ skills, content, loaderDone }) {
-  const runwayRef = useRef(null);
-  const [scrollIndex, setScrollIndex] = useState(0);
-  const [hoveredIndex, setHoveredIndex] = useState(null);
-  const [viewportWidth, setViewportWidth] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth : 1280
+function useCanHover() {
+  const [canHover, setCanHover] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(hover: hover) and (pointer: fine)').matches
+      : true
   );
 
+  useEffect(() => {
+    const mq = window.matchMedia('(hover: hover) and (pointer: fine)');
+    const update = () => setCanHover(mq.matches);
+    update();
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
+  }, []);
+
+  return canHover;
+}
+
+function ScrollSkillsCarousel({ skills, content, loaderDone }) {
+  const runwayRef = useRef(null);
+  const stageRef = useRef(null);
+  const touchStartRef = useRef(null);
+
+  const [scrollIndex, setScrollIndex] = useState(0);
+  const [hoveredIndex, setHoveredIndex] = useState(null);
+  const [stageWidth, setStageWidth] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1024
+  );
+
+  const canHover = useCanHover();
   const count = skills.length;
   const isSingle = count <= 1;
 
@@ -57,9 +50,26 @@ function DesktopSkillsCarousel({ skills, content, loaderDone }) {
   }, [count]);
 
   useEffect(() => {
-    const onResize = () => setViewportWidth(window.innerWidth);
-    window.addEventListener('resize', onResize, { passive: true });
-    return () => window.removeEventListener('resize', onResize);
+    if (!canHover) setHoveredIndex(null);
+  }, [canHover]);
+
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return undefined;
+
+    const measure = () => {
+      const width = stageEl.clientWidth || window.innerWidth;
+      setStageWidth(width);
+    };
+
+    measure();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    ro?.observe(stageEl);
+    window.addEventListener('resize', measure, { passive: true });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
   }, []);
 
   const { scrollYProgress } = useScroll({
@@ -77,7 +87,7 @@ function DesktopSkillsCarousel({ skills, content, loaderDone }) {
     setScrollIndex((prev) => (prev === next ? prev : next));
   });
 
-  const displayIndex = hoveredIndex !== null ? hoveredIndex : scrollIndex;
+  const displayIndex = canHover && hoveredIndex !== null ? hoveredIndex : scrollIndex;
 
   const scrollToSkill = useCallback(
     (targetIdx) => {
@@ -117,9 +127,31 @@ function DesktopSkillsCarousel({ skills, content, loaderDone }) {
     }
   };
 
-  // Horizontal spacing scales smoothly with viewport width
-  const arcSpacing = viewportWidth < 1040 ? 155 : 215;
-  const runwayStyle = isSingle ? undefined : { height: `${Math.max(150, count * 58)}vh` };
+  const handleTouchStart = (e) => {
+    if (e.touches.length !== 1) return;
+    touchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+    };
+  };
+
+  const handleTouchEnd = (e) => {
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start || isSingle || !e.changedTouches?.length) return;
+    const dx = e.changedTouches[0].clientX - start.x;
+    const dy = e.changedTouches[0].clientY - start.y;
+    if (Math.abs(dx) > 36 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+      scrollToSkill(displayIndex + (dx < 0 ? 1 : -1));
+    }
+  };
+
+  // Scale horizontal spacing & circular arc curve dynamically from container width
+  const isNarrow = stageWidth < 680;
+  const arcSpacing = Math.max(68, Math.min(220, Math.round(stageWidth * (isNarrow ? 0.21 : 0.23))));
+  const arcYDrop = isNarrow ? 9 : 14;
+  const arcRotate = isNarrow ? 3 : 4.5;
+  const runwayStyle = isSingle ? undefined : { height: `${Math.max(150, count * 52)}svh` };
 
   return (
     <section
@@ -147,37 +179,43 @@ function DesktopSkillsCarousel({ skills, content, loaderDone }) {
               <span className="skills-counter-total"> of {padTwo(count)}</span>
             </div>
             {!isSingle && (
-              <span className="skills-hud-hint mono">Scroll · Hover · Click</span>
+              <span className="skills-hud-hint mono">
+                {canHover ? 'Scroll · Hover · Click' : 'Scroll · Swipe · Tap'}
+              </span>
             )}
           </div>
         </div>
 
         <div
           className="skills-arc-stage"
+          ref={stageRef}
           role="region"
           aria-label="Interactive skills stack"
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
         >
           {skills.map((skill, i) => {
             const diff = i - scrollIndex;
             const absDiff = Math.abs(diff);
-            const isVisibleInArc = absDiff <= 3;
-            const isHovered = hoveredIndex === i;
+            const maxVisibleOffset = isNarrow ? 2 : 3;
+            const isVisibleInArc = absDiff <= maxVisibleOffset;
+            const isHovered = canHover && hoveredIndex === i;
             const isDisplayActive = displayIndex === i;
             const badgeTag = skill.tag || skill.level;
 
             const targetX = diff * arcSpacing;
-            const targetY = isHovered ? -18 : absDiff * absDiff * 14;
+            const targetY = isHovered ? -16 : absDiff * absDiff * arcYDrop;
             const targetScale = isHovered
               ? 1.05
               : diff === 0
                 ? 1
-                : Math.max(0.74, 1 - absDiff * 0.11);
-            const targetRotate = isHovered || diff === 0 ? 0 : diff * 4.5;
+                : Math.max(0.74, 1 - absDiff * (isNarrow ? 0.13 : 0.11));
+            const targetRotate = isHovered || diff === 0 ? 0 : diff * arcRotate;
             const targetOpacity = !isVisibleInArc
               ? 0
               : isHovered || diff === 0
                 ? 1
-                : Math.max(0.32, 1 - absDiff * 0.25);
+                : Math.max(0.28, 1 - absDiff * (isNarrow ? 0.3 : 0.25));
             const zIndex = isHovered ? 40 : Math.max(1, 30 - absDiff * 6);
 
             return (
@@ -210,10 +248,10 @@ function DesktopSkillsCarousel({ skills, content, loaderDone }) {
                   mass: 0.85,
                 }}
                 onMouseEnter={() => {
-                  if (isVisibleInArc) setHoveredIndex(i);
+                  if (canHover && isVisibleInArc) setHoveredIndex(i);
                 }}
                 onMouseLeave={() => {
-                  setHoveredIndex((curr) => (curr === i ? null : curr));
+                  if (canHover) setHoveredIndex((curr) => (curr === i ? null : curr));
                 }}
                 onClick={() => scrollToSkill(i)}
                 onKeyDown={(e) => handleKeyDown(e, i)}
@@ -224,7 +262,12 @@ function DesktopSkillsCarousel({ skills, content, loaderDone }) {
                 </div>
 
                 <div className="skill-arc-body">
-                  {skill.icon && <span className="skill-arc-icon">{skill.icon}</span>}
+                  {skill.icon &&
+                    (isAssetUrl(skill.icon) ? (
+                      <img src={skill.icon} alt="" className="skill-icon-img" loading="lazy" />
+                    ) : (
+                      <span className="skill-arc-icon">{skill.icon}</span>
+                    ))}
                   <TypeWriter
                     as="h3"
                     text={skill.name}
@@ -248,7 +291,7 @@ function DesktopSkillsCarousel({ skills, content, loaderDone }) {
                 </div>
 
                 <div className="skill-arc-foot mono">
-                  <span>{isDisplayActive ? 'Active' : 'Click to focus'}</span>
+                  <span>{isDisplayActive ? 'Active' : canHover ? 'Click to focus' : 'Tap to focus'}</span>
                 </div>
               </motion.div>
             );
@@ -272,134 +315,6 @@ function DesktopSkillsCarousel({ skills, content, loaderDone }) {
             </div>
           </div>
         )}
-      </div>
-    </section>
-  );
-}
-
-function MobileSkillsStack({ skills, content, loaderDone }) {
-  const [activeIndex, setActiveIndex] = useState(0);
-  const cardRefs = useRef([]);
-
-  useEffect(() => {
-    setActiveIndex((curr) => Math.min(curr, Math.max(0, skills.length - 1)));
-  }, [skills.length]);
-
-  useEffect(() => {
-    if (skills.length <= 1 || typeof IntersectionObserver === 'undefined') return undefined;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            const idx = Number(entry.target.getAttribute('data-skill-idx'));
-            if (!Number.isNaN(idx)) {
-              setActiveIndex(idx);
-            }
-          }
-        });
-      },
-      {
-        rootMargin: '-34% 0px -40% 0px',
-        threshold: 0.1,
-      }
-    );
-
-    cardRefs.current.forEach((node) => {
-      if (node) observer.observe(node);
-    });
-
-    return () => observer.disconnect();
-  }, [skills]);
-
-  const jumpToMobileCard = (idx) => {
-    setActiveIndex(idx);
-    const target = cardRefs.current[idx];
-    if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  };
-
-  return (
-    <section className="section skills-section" id="skills">
-      <div className="section-grid">
-        <div className="section-rail">
-          {content.skillsLabel && <span className="section-label">{content.skillsLabel}</span>}
-        </div>
-        <div className="section-body">
-          <div className="skills-mobile-top">
-            <div>
-              <h2 className="skills-mobile-heading">
-                {content.skillsHeading}
-                {content.skillsHeadingAccent && (
-                  <span className="heading-accent"> {content.skillsHeadingAccent}</span>
-                )}
-              </h2>
-              {content.skillsSubtext && <p className="skills-subtext">{content.skillsSubtext}</p>}
-            </div>
-            <div className="skills-big-counter skills-big-counter-sm" aria-live="polite">
-              <span className="skills-counter-active">{padTwo(activeIndex + 1)}</span>
-              <span className="skills-counter-total"> of {padTwo(skills.length)}</span>
-            </div>
-          </div>
-
-          <div className="skills-mobile-stack">
-            {skills.map((skill, i) => {
-              const isActive = i === activeIndex;
-              const badgeTag = skill.tag || skill.level;
-              return (
-                <button
-                  key={skill.id || `${skill.name}-${i}`}
-                  type="button"
-                  ref={(el) => {
-                    cardRefs.current[i] = el;
-                  }}
-                  data-skill-idx={i}
-                  aria-pressed={isActive}
-                  className={cx('skill-mobile-card', isActive && 'is-active')}
-                  onClick={() => setActiveIndex(i)}
-                >
-                  <div className="skill-arc-top">
-                    <span className="skill-arc-num">{padTwo(i + 1)}</span>
-                    {badgeTag && <span className="skill-arc-tag">{badgeTag}</span>}
-                  </div>
-                  <div className="skill-mobile-main">
-                    {skill.icon && <span className="skill-arc-icon">{skill.icon}</span>}
-                    <TypeWriter
-                      as="h3"
-                      text={skill.name}
-                      speed={36}
-                      delay={20}
-                      cursor
-                      hideCursorOnComplete={false}
-                      showStaticWhenInactive
-                      active={loaderDone && isActive}
-                    />
-                  </div>
-                  {skill.description && <p className="skill-mobile-desc">{skill.description}</p>}
-                </button>
-              );
-            })}
-          </div>
-
-          {skills.length > 1 && (
-            <div className="skills-stage-footer">
-              <div className="skills-dots" role="tablist" aria-label="Skills indicator">
-                {skills.map((skill, i) => (
-                  <button
-                    key={skill.id || `${skill.name}-mob-dot-${i}`}
-                    type="button"
-                    role="tab"
-                    aria-selected={activeIndex === i}
-                    aria-label={`Jump to ${skill.name}`}
-                    className={cx('skills-dot', activeIndex === i && 'active')}
-                    onClick={() => jumpToMobileCard(i)}
-                  />
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
       </div>
     </section>
   );
@@ -432,7 +347,12 @@ function ReducedSkillsGrid({ skills, content }) {
                     {badgeTag && <span className="skill-arc-tag">{badgeTag}</span>}
                   </div>
                   <h3>
-                    {skill.icon ? `${skill.icon} ` : ''}
+                    {skill.icon &&
+                      (isAssetUrl(skill.icon) ? (
+                        <img src={skill.icon} alt="" className="skill-icon-img skill-icon-inline" loading="lazy" />
+                      ) : (
+                        `${skill.icon} `
+                      ))}
                     {skill.name}
                   </h3>
                   {skill.description && <p>{skill.description}</p>}
@@ -447,19 +367,15 @@ function ReducedSkillsGrid({ skills, content }) {
 }
 
 export default function SkillsCarousel({ skills, content, loaderDone = true }) {
-  const mode = useSkillsMode();
+  const prefersReducedMotion = useReducedMotion();
 
   if (!Array.isArray(skills) || skills.length === 0) {
     return null;
   }
 
-  if (mode === 'reduced') {
+  if (prefersReducedMotion) {
     return <ReducedSkillsGrid skills={skills} content={content} />;
   }
 
-  if (mode === 'mobile') {
-    return <MobileSkillsStack skills={skills} content={content} loaderDone={loaderDone} />;
-  }
-
-  return <DesktopSkillsCarousel skills={skills} content={content} loaderDone={loaderDone} />;
+  return <ScrollSkillsCarousel skills={skills} content={content} loaderDone={loaderDone} />;
 }

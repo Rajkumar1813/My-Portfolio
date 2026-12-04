@@ -17,3 +17,9 @@ const app = firebaseReady ? initializeApp(config) : null;
 export const auth = app ? getAuth(app) : null;
 export const db = app ? getFirestore(app) : null;
 export const storage = app ? getStorage(app) : null;
+
+if (storage) {
+  // Surface bucket/rules/network failures promptly instead of waiting 10 minutes
+  storage.maxUploadRetryTime = 20000;
+  storage.maxOperationRetryTime = 15000;
+}

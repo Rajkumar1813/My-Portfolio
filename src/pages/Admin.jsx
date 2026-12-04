@@ -12,7 +12,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
+import { deleteObject, ref } from 'firebase/storage';
 import {
   AlertTriangle,
   ArrowDown,
@@ -40,14 +40,17 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
   UserRound,
   Wrench,
   X,
+  XCircle,
 } from 'lucide-react';
 import { auth, db, storage, firebaseReady } from '../lib/firebase';
+import { isAssetUrl, uploadFile } from '../lib/uploadFile';
 import BrandMark from '../components/BrandMark';
 import {
   applyThemeVariables,
@@ -88,18 +91,11 @@ const EMPTY_SERVICE = {
   description: '',
 };
 
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_BRANDING_BYTES = 2 * 1024 * 1024;
-const MAX_RESUME_BYTES = 5 * 1024 * 1024;
 const RESUME_STORAGE_PATH = 'portfolio/resume/resume.pdf';
-const LOGO_MIME_TYPES = new Set(['image/png', 'image/svg+xml', 'image/webp']);
-const FAVICON_MIME_TYPES = new Set([
-  'image/png',
-  'image/svg+xml',
-  'image/webp',
-  'image/x-icon',
-  'image/vnd.microsoft.icon',
-]);
+
+function safeUploadName(file) {
+  return (file?.name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_');
+}
 
 function mapFirebaseError(err, fallback = 'Something went wrong. Please try again.') {
   const code = err?.code || '';
@@ -124,13 +120,30 @@ function mapFirebaseError(err, fallback = 'Something went wrong. Please try agai
       return 'Firebase is temporarily unreachable. Check your connection and retry.';
     case 'storage/unauthorized':
       return 'Upload blocked by Firebase Storage rules. Deploy storage.rules and confirm you are signed in as an active admin.';
+    case 'storage/bucket-not-found':
+      return 'Firebase Storage bucket not found. Enable Storage in Firebase Console and verify VITE_FIREBASE_STORAGE_BUCKET.';
     case 'storage/canceled':
-      return 'Branding upload was canceled.';
+      return 'Upload was canceled.';
     case 'storage/retry-limit-exceeded':
-      return 'Upload timed out due to a slow or unstable network. Please try again.';
+      return 'Upload timed out or bucket/CORS failed. Check Storage is enabled and your network connection.';
     default:
       return err?.message && !err.message.includes('Firebase:') ? err.message : fallback;
   }
+}
+
+function makeCodedError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function reportAdminError(context, err, fallback = 'Operation failed.') {
+  const code = err?.code || err?.name || 'unknown-error';
+  const rawMessage = err?.message || fallback;
+  console.error(`[Admin:${context}] ${code}:`, rawMessage, err);
+  const hint = mapFirebaseError(err, '');
+  const base = `[${code}] ${rawMessage}`;
+  return hint && hint !== rawMessage && !rawMessage.includes(hint) ? `${base} — ${hint}` : base;
 }
 
 function isValidOptionalUrl(value) {
@@ -162,191 +175,47 @@ function formatDate(timestamp) {
   });
 }
 
-async function uploadImageWithProgress(folder, file, onProgress) {
-  if (!file) throw new Error('No file selected.');
-  if (!file.type?.startsWith('image/')) {
-    throw new Error('Please choose a valid image file (PNG, JPG, WebP, etc.).');
-  }
-  if (file.size >= MAX_IMAGE_BYTES) {
-    throw new Error('Image must be smaller than 10 MB.');
-  }
-
-  const publicKey = (import.meta.env.VITE_IMAGEKIT_PUBLIC_KEY || '').trim();
-  const urlEndpoint = (import.meta.env.VITE_IMAGEKIT_URL_ENDPOINT || '').trim();
-  const apiBase = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
-
-  if (!publicKey || !urlEndpoint) {
-    throw new Error(
-      'ImageKit is not configured. Set VITE_IMAGEKIT_PUBLIC_KEY and VITE_IMAGEKIT_URL_ENDPOINT in .env.'
-    );
-  }
-  if (!apiBase) {
-    throw new Error('VITE_API_URL is required to sign ImageKit uploads.');
-  }
-  if (!auth?.currentUser) {
-    throw new Error('You must be signed in as an admin to upload images.');
-  }
-
-  const idToken = await auth.currentUser.getIdToken();
-  let authRes;
-  try {
-    authRes = await fetch(`${apiBase}/api/imagekit/auth`, {
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
-  } catch {
-    throw new Error('Could not reach backend server for ImageKit signature. Start npm run server.');
-  }
-
-  const authData = await authRes.json().catch(() => ({}));
-  if (!authRes.ok) {
-    throw new Error(authData.error || 'Could not authenticate ImageKit upload.');
-  }
-
-  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const formData = new FormData();
-  formData.append('file', file);
-  formData.append('fileName', `${Date.now()}-${safeName}`);
-  formData.append('folder', `/${folder.replace(/^\/+|\/+$/g, '')}`);
-  formData.append('useUniqueFileName', 'true');
-  formData.append('publicKey', authData.publicKey || publicKey);
-  formData.append('token', authData.token);
-  formData.append('expire', String(authData.expire));
-  formData.append('signature', authData.signature);
-
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', 'https://upload.imagekit.io/api/v1/files/upload');
-
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable && event.total > 0) {
-        onProgress(Math.round((event.loaded / event.total) * 100));
-      }
-    };
-
-    xhr.onload = () => {
-      let body = {};
-      try {
-        body = JSON.parse(xhr.responseText || '{}');
-      } catch {
-        // Ignore parse failure
-      }
-      if (xhr.status >= 200 && xhr.status < 300 && body.url) {
-        resolve(body.url);
-      } else {
-        reject(new Error(body.message || 'ImageKit upload failed.'));
-      }
-    };
-
-    xhr.onerror = () => reject(new Error('Network error while uploading to ImageKit.'));
-    xhr.onabort = () => reject(new Error('Image upload was canceled.'));
-    xhr.send(formData);
-  });
-}
-
-function uploadBrandingToStorage(kind, file, onProgress) {
-  return new Promise((resolve, reject) => {
-    if (!file) {
-      reject(new Error('Please select a file first.'));
-      return;
-    }
-    if (!storage) {
-      reject(new Error('Firebase Storage is not configured in .env.'));
-      return;
-    }
-
-    const allowedTypes = kind === 'favicon' ? FAVICON_MIME_TYPES : LOGO_MIME_TYPES;
-    if (!allowedTypes.has(file.type)) {
-      reject(
-        new Error(
-          kind === 'favicon'
-            ? 'Favicon must be a PNG, SVG, WebP, or ICO file.'
-            : 'Logo must be a PNG, SVG, or WebP file.'
-        )
-      );
-      return;
-    }
-
-    if (file.size > MAX_BRANDING_BYTES) {
-      reject(new Error('File is too large. Maximum allowed size is 2 MB.'));
-      return;
-    }
-
-    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const storageRef = ref(storage, `portfolio/branding/${kind}-${Date.now()}-${safeName}`);
-    const task = uploadBytesResumable(storageRef, file, { contentType: file.type });
-
-    task.on(
-      'state_changed',
-      (snapshot) => {
-        if (snapshot.totalBytes > 0) {
-          onProgress(Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
-        }
-      },
-      (err) => reject(err),
-      async () => {
-        try {
-          const url = await getDownloadURL(task.snapshot.ref);
-          resolve(url);
-        } catch (err) {
-          reject(err);
-        }
-      }
-    );
-  });
-}
-
 function appendCacheBuster(url, stamp) {
   if (!url) return '';
   const sep = url.includes('?') ? '&' : '?';
   return `${url}${sep}v=${stamp}`;
 }
 
-function uploadResumeToStorage(file, onProgress) {
-  return new Promise((resolve, reject) => {
-    if (!file) {
-      reject(new Error('Please select a PDF file first.'));
-      return;
-    }
-    if (!storage) {
-      reject(new Error('Firebase Storage is not configured in .env.'));
-      return;
-    }
-
-    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    if (!isPdf) {
-      reject(new Error('Only PDF files (.pdf) are allowed for your resume.'));
-      return;
-    }
-
-    if (file.size > MAX_RESUME_BYTES) {
-      reject(new Error('Resume PDF must be 5 MB or smaller.'));
-      return;
-    }
-
-    const storageRef = ref(storage, RESUME_STORAGE_PATH);
-    const task = uploadBytesResumable(storageRef, file, {
-      contentType: 'application/pdf',
-      contentDisposition: `inline; filename="${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}"`,
-    });
-
-    task.on(
-      'state_changed',
-      (snapshot) => {
-        if (snapshot.totalBytes > 0) {
-          onProgress(Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
-        }
-      },
-      (err) => reject(err),
-      async () => {
-        try {
-          const url = await getDownloadURL(task.snapshot.ref);
-          resolve(url);
-        } catch (err) {
-          reject(err);
-        }
-      }
+function UploadSlotFeedback({ slot, label, onCancel, onRetry, onDismissError }) {
+  if (!slot) return null;
+  if (slot.pct !== null && slot.pct !== undefined) {
+    return (
+      <div className="upload-progress">
+        <div className="upload-progress-bar" style={{ width: `${slot.pct}%` }} />
+        <div className="upload-progress-row">
+          <span>
+            {label} {slot.pct}%
+          </span>
+          <button type="button" className="upload-inline-btn" onClick={onCancel}>
+            Cancel
+          </button>
+        </div>
+      </div>
     );
-  });
+  }
+  if (slot.error) {
+    return (
+      <div className="upload-error-banner" role="alert">
+        <span>{slot.error}</span>
+        <div className="upload-error-actions">
+          {slot.canRetry && (
+            <button type="button" className="upload-inline-btn retry" onClick={onRetry}>
+              Retry
+            </button>
+          )}
+          <button type="button" className="upload-inline-btn" onClick={onDismissError}>
+            Dismiss
+          </button>
+        </div>
+      </div>
+    );
+  }
+  return null;
 }
 
 function SaveBadge({ state }) {
@@ -454,7 +323,6 @@ export default function Admin() {
 
   const [projectDraft, setProjectDraft] = useState(EMPTY_PROJECT);
   const [projectErrors, setProjectErrors] = useState({});
-  const [projectUploadPct, setProjectUploadPct] = useState(null);
   const [dragProjectId, setDragProjectId] = useState(null);
 
   const [newSkill, setNewSkill] = useState({ name: '', tag: '', icon: '', level: '', description: '' });
@@ -480,15 +348,16 @@ export default function Admin() {
   });
 
   const [messageFilter, setMessageFilter] = useState('all');
-  const [photoUploadPct, setPhotoUploadPct] = useState(null);
   const [photoPreviewError, setPhotoPreviewError] = useState(false);
   const [extraRoleDraft, setExtraRoleDraft] = useState('');
-  const [logoUploadPct, setLogoUploadPct] = useState(null);
-  const [faviconUploadPct, setFaviconUploadPct] = useState(null);
-  const [resumeUploadPct, setResumeUploadPct] = useState(null);
+  const [uploadSlots, setUploadSlots] = useState({});
+  const uploadTasksRef = useRef({});
+  const uploadRetryRef = useRef({});
 
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewVersion, setPreviewVersion] = useState(() => Date.now());
+  const [systemChecks, setSystemChecks] = useState([]);
+  const [runningChecks, setRunningChecks] = useState(false);
 
   const [saveStates, setSaveStates] = useState({
     hero: 'idle',
@@ -870,11 +739,12 @@ export default function Admin() {
       setSavedProfile(targetProfile);
       setContent(targetContent);
       setSavedContent(targetContent);
+      broadcastContentUpdate();
       markSaveState(sectionKey, 'saved');
       pushToast('success', 'Changes saved and published.');
     } catch (err) {
       markSaveState(sectionKey, 'error');
-      pushToast('error', mapFirebaseError(err, 'Could not save changes.'));
+      pushToast('error', reportAdminError(`firestore-save:${sectionKey}`, err, 'Could not save changes.'));
     } finally {
       setBusyAction(false);
     }
@@ -898,6 +768,7 @@ export default function Admin() {
       name: profile.name.trim(),
       role: profile.role.trim(),
       roles: cleanRoles,
+      location: (profile.location || '').trim(),
       intro: profile.intro.trim(),
       photoUrl: profile.photoUrl.trim(),
     };
@@ -908,6 +779,9 @@ export default function Admin() {
       heroEyebrowPrefix: content.heroEyebrowPrefix.trim(),
       heroPrimaryCta: content.heroPrimaryCta.trim(),
       heroSecondaryCta: content.heroSecondaryCta.trim(),
+      heroTypingSpeed: Math.min(300, Math.max(15, Number(content.heroTypingSpeed) || 65)),
+      heroDeleteSpeed: Math.min(200, Math.max(10, Number(content.heroDeleteSpeed) || 35)),
+      heroTypingPause: Math.min(8000, Math.max(300, Number(content.heroTypingPause) || 1500)),
       scrollCueText: content.scrollCueText.trim(),
       floatTagTop: content.floatTagTop.trim(),
       floatTagBottom: content.floatTagBottom.trim(),
@@ -915,21 +789,90 @@ export default function Admin() {
     await saveProfileAndContent('hero', cleanProfile, cleanContent);
   }
 
+  async function executeUploadSlot(slotKey, buildPath, file, onSuccess, options = {}, sectionKey = null) {
+    if (!file) return;
+    uploadRetryRef.current[slotKey] = { buildPath, file, onSuccess, options, sectionKey };
+    setUploadSlots((prev) => ({
+      ...prev,
+      [slotKey]: { pct: 0, error: '', canRetry: false },
+    }));
+    if (sectionKey) markSaveState(sectionKey, 'saving');
+
+    const path = typeof buildPath === 'function' ? buildPath(file) : buildPath;
+    const taskPromise = uploadFile(
+      path,
+      file,
+      (pct) => {
+        setUploadSlots((prev) => ({
+          ...prev,
+          [slotKey]: { ...(prev[slotKey] || {}), pct, error: '' },
+        }));
+      },
+      options
+    );
+    uploadTasksRef.current[slotKey] = taskPromise;
+
+    try {
+      const url = await taskPromise;
+      await onSuccess(url, file);
+      broadcastContentUpdate();
+      setUploadSlots((prev) => {
+        const next = { ...prev };
+        delete next[slotKey];
+        return next;
+      });
+      if (sectionKey) markSaveState(sectionKey, 'saved');
+    } catch (err) {
+      const detail = reportAdminError(`upload:${slotKey}`, err, 'Upload failed.');
+      setUploadSlots((prev) => ({
+        ...prev,
+        [slotKey]: { pct: null, error: detail, canRetry: Boolean(uploadRetryRef.current[slotKey]) },
+      }));
+      if (sectionKey) markSaveState(sectionKey, 'error');
+      pushToast('error', detail);
+    } finally {
+      if (uploadTasksRef.current[slotKey] === taskPromise) {
+        delete uploadTasksRef.current[slotKey];
+      }
+    }
+  }
+
+  function cancelUploadSlot(slotKey) {
+    uploadTasksRef.current[slotKey]?.cancel?.();
+  }
+
+  function retryUploadSlot(slotKey) {
+    const saved = uploadRetryRef.current[slotKey];
+    if (!saved) return;
+    executeUploadSlot(slotKey, saved.buildPath, saved.file, saved.onSuccess, saved.options, saved.sectionKey);
+  }
+
+  function dismissUploadError(slotKey) {
+    setUploadSlots((prev) => {
+      const next = { ...prev };
+      delete next[slotKey];
+      return next;
+    });
+  }
+
   async function handleProfilePhotoUpload(e) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     setPhotoPreviewError(false);
-    setPhotoUploadPct(0);
-    try {
-      const url = await uploadImageWithProgress('portfolio/profile', file, setPhotoUploadPct);
-      setProfile((prev) => ({ ...prev, photoUrl: url }));
-      pushToast('success', 'Portrait uploaded. Click "Save hero" to publish it.');
-    } catch (err) {
-      pushToast('error', mapFirebaseError(err, 'Portrait upload failed.'));
-    } finally {
-      setPhotoUploadPct(null);
-    }
+    await executeUploadSlot(
+      'portrait',
+      (f) => `portfolio/profile/portrait-${Date.now()}-${safeUploadName(f)}`,
+      file,
+      async (url) => {
+        await setDoc(doc(db, 'profile', 'main'), { photoUrl: url }, { merge: true });
+        setProfile((prev) => ({ ...prev, photoUrl: url }));
+        setSavedProfile((prev) => ({ ...prev, photoUrl: url }));
+        pushToast('success', 'Portrait uploaded and published.');
+      },
+      {},
+      'hero'
+    );
   }
 
   async function handleSaveAbout(e) {
@@ -968,7 +911,7 @@ export default function Admin() {
         pushToast('success', 'Contact settings saved.');
       } catch (err) {
         markSaveState('contact', 'error');
-        pushToast('error', mapFirebaseError(err, 'Could not save contact settings.'));
+        pushToast('error', reportAdminError('save-contact', err, 'Could not save contact settings.'));
       } finally {
         setBusyAction(false);
       }
@@ -989,7 +932,7 @@ export default function Admin() {
       if (toastMsg) pushToast('success', toastMsg);
     } catch (err) {
       markSaveState('contact', 'error');
-      pushToast('error', mapFirebaseError(err, 'Could not update social links.'));
+      pushToast('error', reportAdminError('save-socials', err, 'Could not update social links.'));
     } finally {
       setBusyAction(false);
     }
@@ -1067,7 +1010,7 @@ export default function Admin() {
       pushToast('success', 'Theme colors applied everywhere.');
     } catch (err) {
       markSaveState('theme', 'error');
-      pushToast('error', mapFirebaseError(err, 'Failed to save theme.'));
+      pushToast('error', reportAdminError('save-theme', err, 'Failed to save theme.'));
     } finally {
       setBusyAction(false);
     }
@@ -1088,7 +1031,7 @@ export default function Admin() {
       if (toastMsg) pushToast('success', toastMsg);
     } catch (err) {
       markSaveState('branding', 'error');
-      pushToast('error', mapFirebaseError(err, 'Failed to save branding settings.'));
+      pushToast('error', reportAdminError('save-branding', err, 'Failed to save branding settings.'));
     } finally {
       setBusyAction(false);
     }
@@ -1099,21 +1042,21 @@ export default function Admin() {
     e.target.value = '';
     if (!file) return;
 
-    const setPct = kind === 'favicon' ? setFaviconUploadPct : setLogoUploadPct;
-    setPct(0);
-    try {
-      const url = await uploadBrandingToStorage(kind, file, setPct);
-      const nextBranding =
-        kind === 'favicon' ? { ...branding, faviconUrl: url } : { ...branding, logoUrl: url };
-      await saveBrandingDoc(
-        nextBranding,
-        kind === 'favicon' ? 'Favicon uploaded and saved.' : 'Logo uploaded and saved.'
-      );
-    } catch (err) {
-      pushToast('error', mapFirebaseError(err, 'Branding upload failed.'));
-    } finally {
-      setPct(null);
-    }
+    await executeUploadSlot(
+      kind,
+      (f) => `portfolio/branding/${kind}-${Date.now()}-${safeUploadName(f)}`,
+      file,
+      async (url) => {
+        const nextBranding =
+          kind === 'favicon' ? { ...branding, faviconUrl: url } : { ...branding, logoUrl: url };
+        await saveBrandingDoc(
+          nextBranding,
+          kind === 'favicon' ? 'Favicon uploaded and saved.' : 'Logo uploaded and saved.'
+        );
+      },
+      {},
+      'branding'
+    );
   }
 
   async function handleResumeUpload(e) {
@@ -1121,28 +1064,27 @@ export default function Admin() {
     e.target.value = '';
     if (!file) return;
 
-    setResumeUploadPct(0);
-    setBusyAction(true);
-    markSaveState('resume', 'saving');
-    try {
-      const rawUrl = await uploadResumeToStorage(file, setResumeUploadPct);
-      const now = Date.now();
-      const payload = {
-        resumeUrl: appendCacheBuster(rawUrl, now),
-        resumeName: file.name,
-        updatedAt: now,
-      };
-      await setDoc(doc(db, 'siteSettings', 'resume'), payload, { merge: true });
-      setResume(payload);
-      markSaveState('resume', 'saved');
-      pushToast('success', 'Resume PDF uploaded and published.');
-    } catch (err) {
-      markSaveState('resume', 'error');
-      pushToast('error', mapFirebaseError(err, 'Resume upload failed.'));
-    } finally {
-      setResumeUploadPct(null);
-      setBusyAction(false);
-    }
+    await executeUploadSlot(
+      'resume',
+      RESUME_STORAGE_PATH,
+      file,
+      async (rawUrl, uploadedFile) => {
+        const now = Date.now();
+        const payload = {
+          resumeUrl: appendCacheBuster(rawUrl, now),
+          resumeName: uploadedFile.name,
+          updatedAt: now,
+        };
+        await setDoc(doc(db, 'siteSettings', 'resume'), payload, { merge: true });
+        setResume(payload);
+        pushToast('success', 'Resume PDF uploaded and published.');
+      },
+      {
+        contentType: 'application/pdf',
+        contentDisposition: `inline; filename="${safeUploadName(file)}"`,
+      },
+      'resume'
+    );
   }
 
   function requestDeleteResume() {
@@ -1167,7 +1109,7 @@ export default function Admin() {
           pushToast('success', 'Resume deleted.');
         } catch (err) {
           markSaveState('resume', 'error');
-          pushToast('error', mapFirebaseError(err, 'Could not delete resume.'));
+          pushToast('error', reportAdminError('delete-resume', err, 'Could not delete resume.'));
         } finally {
           setConfirmModal(null);
         }
@@ -1186,11 +1128,12 @@ export default function Admin() {
         batch.update(doc(db, collectionName, item.id), { order: item.order });
       });
       await batch.commit();
+      broadcastContentUpdate();
       markSaveState(sectionKey, 'saved');
     } catch (err) {
       setter(previous);
       markSaveState(sectionKey, 'error');
-      pushToast('error', mapFirebaseError(err, 'Could not save order.'));
+      pushToast('error', reportAdminError(`reorder:${collectionName}`, err, 'Could not save order.'));
     } finally {
       setBusyAction(false);
     }
@@ -1211,17 +1154,53 @@ export default function Admin() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setProjectUploadPct(0);
-    try {
-      const url = await uploadImageWithProgress('portfolio/projects', file, setProjectUploadPct);
-      setProjectDraft((prev) => ({ ...prev, imageUrl: url }));
-      setProjectErrors((prev) => ({ ...prev, imageUrl: undefined }));
-      pushToast('success', 'Cover image uploaded.');
-    } catch (err) {
-      pushToast('error', mapFirebaseError(err, 'Cover image upload failed.'));
-    } finally {
-      setProjectUploadPct(null);
-    }
+    await executeUploadSlot(
+      'project',
+      (f) => `portfolio/projects/project-${Date.now()}-${safeUploadName(f)}`,
+      file,
+      async (url) => {
+        setProjectDraft((prev) => ({ ...prev, imageUrl: url }));
+        setProjectErrors((prev) => ({ ...prev, imageUrl: undefined }));
+        if (projectDraft.id) {
+          await updateDoc(doc(db, 'projects', projectDraft.id), { imageUrl: url });
+          setProjects((prev) =>
+            prev.map((item) => (item.id === projectDraft.id ? { ...item, imageUrl: url } : item))
+          );
+          pushToast('success', 'Project cover uploaded and saved.');
+        } else {
+          pushToast('success', 'Cover image uploaded. Click "Add project" to publish.');
+        }
+      },
+      {},
+      'projects'
+    );
+  }
+
+  async function handleSkillIconUpload(mode, e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const slotKey = mode === 'edit' ? 'skillEdit' : 'skillAdd';
+    await executeUploadSlot(
+      slotKey,
+      (f) => `portfolio/skills/skill-${Date.now()}-${safeUploadName(f)}`,
+      file,
+      async (url) => {
+        if (mode === 'edit' && editingSkillId) {
+          await updateDoc(doc(db, 'skills', editingSkillId), { icon: url });
+          setEditingSkillDraft((prev) => ({ ...prev, icon: url }));
+          setSkills((prev) =>
+            prev.map((item) => (item.id === editingSkillId ? { ...item, icon: url } : item))
+          );
+          pushToast('success', 'Skill icon uploaded and saved.');
+        } else {
+          setNewSkill((prev) => ({ ...prev, icon: url }));
+          pushToast('success', 'Skill icon uploaded. Click "Add" to publish skill.');
+        }
+      },
+      {},
+      'skills'
+    );
   }
 
   async function saveProject(e) {
@@ -1265,7 +1244,7 @@ export default function Admin() {
       markSaveState('projects', 'saved');
     } catch (err) {
       markSaveState('projects', 'error');
-      pushToast('error', mapFirebaseError(err, 'Could not save project.'));
+      pushToast('error', reportAdminError('save-project', err, 'Could not save project.'));
     } finally {
       setBusyAction(false);
     }
@@ -1284,7 +1263,7 @@ export default function Admin() {
       pushToast('success', nextVisible ? 'Project is now visible.' : 'Project hidden from portfolio.');
     } catch (err) {
       markSaveState('projects', 'error');
-      pushToast('error', mapFirebaseError(err, 'Could not update project visibility.'));
+      pushToast('error', reportAdminError('toggle-project', err, 'Could not update project visibility.'));
     } finally {
       setBusyAction(false);
     }
@@ -1301,13 +1280,16 @@ export default function Admin() {
         try {
           await deleteDoc(doc(db, collectionName, id));
           setter((prev) => prev.filter((item) => item.id !== id));
+          if (sectionKey !== 'messages') {
+            broadcastContentUpdate();
+          }
           if (onAfter) onAfter();
           if (sectionKey !== 'messages') {
             markSaveState(sectionKey, 'saved');
           }
           pushToast('success', `"${label}" deleted.`);
         } catch (err) {
-          pushToast('error', mapFirebaseError(err, 'Could not delete item.'));
+          pushToast('error', reportAdminError(`delete:${collectionName}`, err, 'Could not delete item.'));
         } finally {
           setConfirmModal(null);
         }
@@ -1337,11 +1319,12 @@ export default function Admin() {
       const created = await addDoc(collection(db, 'skills'), payload);
       setSkills((prev) => [...prev, { id: created.id, ...payload }]);
       setNewSkill({ name: '', tag: '', icon: '', level: '', description: '' });
+      broadcastContentUpdate();
       markSaveState('skills', 'saved');
       pushToast('success', 'Skill added.');
     } catch (err) {
       markSaveState('skills', 'error');
-      pushToast('error', mapFirebaseError(err, 'Could not add skill.'));
+      pushToast('error', reportAdminError('add-skill', err, 'Could not add skill.'));
     } finally {
       setBusyAction(false);
     }
@@ -1366,11 +1349,12 @@ export default function Admin() {
       await updateDoc(doc(db, 'skills', skillId), payload);
       setSkills((prev) => prev.map((s) => (s.id === skillId ? { ...s, ...payload } : s)));
       setEditingSkillId('');
+      broadcastContentUpdate();
       markSaveState('skills', 'saved');
       pushToast('success', 'Skill updated.');
     } catch (err) {
       markSaveState('skills', 'error');
-      pushToast('error', mapFirebaseError(err, 'Could not update skill.'));
+      pushToast('error', reportAdminError('update-skill', err, 'Could not update skill.'));
     } finally {
       setBusyAction(false);
     }
@@ -1407,7 +1391,7 @@ export default function Admin() {
       markSaveState('experience', 'saved');
     } catch (err) {
       markSaveState('experience', 'error');
-      pushToast('error', mapFirebaseError(err, 'Could not save experience entry.'));
+      pushToast('error', reportAdminError('save-experience', err, 'Could not save experience entry.'));
     } finally {
       setBusyAction(false);
     }
@@ -1442,7 +1426,7 @@ export default function Admin() {
       markSaveState('services', 'saved');
     } catch (err) {
       markSaveState('services', 'error');
-      pushToast('error', mapFirebaseError(err, 'Could not save service.'));
+      pushToast('error', reportAdminError('save-service', err, 'Could not save service.'));
     } finally {
       setBusyAction(false);
     }
@@ -1464,11 +1448,175 @@ export default function Admin() {
       );
       pushToast('success', nextRead ? 'Marked as read.' : 'Marked as unread.');
     } catch (err) {
-      pushToast('error', mapFirebaseError(err, 'Could not update message status.'));
+      pushToast('error', reportAdminError('toggle-message', err, 'Could not update message status.'));
     } finally {
       setBusyAction(false);
     }
   }
+
+  const runSystemChecks = useCallback(async () => {
+    setRunningChecks(true);
+    const results = [];
+    const record = (key, label, ok, detail) => {
+      results.push({ key, label, status: ok ? 'pass' : 'fail', detail });
+      setSystemChecks([...results]);
+    };
+
+    // 1. Firebase env vars loaded
+    const envVars = {
+      VITE_FIREBASE_API_KEY: (import.meta.env.VITE_FIREBASE_API_KEY || '').trim(),
+      VITE_FIREBASE_AUTH_DOMAIN: (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim(),
+      VITE_FIREBASE_PROJECT_ID: (import.meta.env.VITE_FIREBASE_PROJECT_ID || '').trim(),
+      VITE_FIREBASE_STORAGE_BUCKET: (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim(),
+      VITE_FIREBASE_MESSAGING_SENDER_ID: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
+      VITE_FIREBASE_APP_ID: (import.meta.env.VITE_FIREBASE_APP_ID || '').trim(),
+    };
+    const missingEnv = Object.entries(envVars)
+      .filter(([, val]) => !val)
+      .map(([name]) => name);
+    const validBucketFormat = /\.(firebasestorage\.app|appspot\.com)$/i.test(
+      envVars.VITE_FIREBASE_STORAGE_BUCKET
+    );
+    if (missingEnv.length === 0 && validBucketFormat && firebaseReady) {
+      record(
+        'env',
+        'Firebase env vars loaded',
+        true,
+        `Project: ${envVars.VITE_FIREBASE_PROJECT_ID} · Bucket: ${envVars.VITE_FIREBASE_STORAGE_BUCKET}`
+      );
+    } else {
+      const reasons = [];
+      if (missingEnv.length) reasons.push(`Missing: ${missingEnv.join(', ')}`);
+      if (!validBucketFormat) {
+        reasons.push(
+          `Invalid VITE_FIREBASE_STORAGE_BUCKET "${envVars.VITE_FIREBASE_STORAGE_BUCKET || '(empty)'}" (must end with .firebasestorage.app or .appspot.com)`
+        );
+      }
+      record('env', 'Firebase env vars loaded', false, reasons.join(' · '));
+    }
+
+    // 2. Signed-in UID
+    const currentUser = auth?.currentUser || null;
+    if (currentUser?.uid) {
+      record(
+        'uid',
+        'Signed-in UID',
+        true,
+        `${currentUser.uid}${currentUser.email ? ` (${currentUser.email})` : ''}`
+      );
+    } else {
+      record('uid', 'Signed-in UID', false, 'No authenticated Firebase user found.');
+    }
+
+    // 3. admins/{uid} exists & active
+    if (!db || !currentUser?.uid) {
+      record('admin-doc', 'admins/{uid} document exists & active', false, 'Skipped (no Firestore or UID).');
+    } else {
+      try {
+        const adminSnap = await getDoc(doc(db, 'admins', currentUser.uid));
+        if (!adminSnap.exists()) {
+          record(
+            'admin-doc',
+            'admins/{uid} document exists & active',
+            false,
+            `Document admins/${currentUser.uid} does not exist.`
+          );
+        } else if (adminSnap.data()?.active === false) {
+          record(
+            'admin-doc',
+            'admins/{uid} document exists & active',
+            false,
+            `Document admins/${currentUser.uid} has active: false.`
+          );
+        } else {
+          record(
+            'admin-doc',
+            'admins/{uid} document exists & active',
+            true,
+            `admins/${currentUser.uid} exists (active !== false)`
+          );
+        }
+      } catch (err) {
+        console.error('[SystemCheck:admins]', err?.code, err?.message, err);
+        record(
+          'admin-doc',
+          'admins/{uid} document exists & active',
+          false,
+          `[${err?.code || 'error'}] ${err?.message || 'Read failed'}`
+        );
+      }
+    }
+
+    // 4. Firestore read
+    if (!db) {
+      record('fs-read', 'Firestore read', false, 'Firestore client is not initialized.');
+    } else {
+      try {
+        const snap = await getDoc(doc(db, 'siteSettings', 'content'));
+        record(
+          'fs-read',
+          'Firestore read',
+          true,
+          `Read siteSettings/content (${snap.exists() ? 'exists' : 'not yet created'})`
+        );
+      } catch (err) {
+        console.error('[SystemCheck:fs-read]', err?.code, err?.message, err);
+        record('fs-read', 'Firestore read', false, `[${err?.code || 'error'}] ${err?.message || 'Read failed'}`);
+      }
+    }
+
+    // 5. Firestore test write & delete
+    if (!db || !currentUser?.uid) {
+      record('fs-write', 'Firestore test write & delete', false, 'Skipped (no Firestore or UID).');
+    } else {
+      const probeRef = doc(db, 'siteSettings', '_healthcheck');
+      try {
+        await setDoc(probeRef, { checkedAt: Date.now(), uid: currentUser.uid }, { merge: true });
+        await deleteDoc(probeRef);
+        record('fs-write', 'Firestore test write & delete', true, 'Wrote and deleted siteSettings/_healthcheck.');
+      } catch (err) {
+        console.error('[SystemCheck:fs-write]', err?.code, err?.message, err);
+        record(
+          'fs-write',
+          'Firestore test write & delete',
+          false,
+          `[${err?.code || 'error'}] ${err?.message || 'Write/delete rejected'}`
+        );
+      }
+    }
+
+    // 6. Storage test upload & delete in portfolio/_healthcheck/
+    if (!storage || !currentUser?.uid) {
+      record('storage-rw', 'Storage upload & delete (portfolio/_healthcheck/)', false, 'Skipped (Storage or UID missing).');
+    } else {
+      const probePath = `portfolio/_healthcheck/probe-${Date.now()}.png`;
+      try {
+        const pngBytes = Uint8Array.from(
+          atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='),
+          (c) => c.charCodeAt(0)
+        );
+        const blob = new Blob([pngBytes], { type: 'image/png' });
+        await uploadFile(probePath, blob, undefined, { contentType: 'image/png' });
+        await deleteObject(ref(storage, probePath));
+        record(
+          'storage-rw',
+          'Storage upload & delete (portfolio/_healthcheck/)',
+          true,
+          `Uploaded & deleted ${probePath}`
+        );
+      } catch (err) {
+        console.error('[SystemCheck:storage]', err?.code, err?.message, err);
+        record(
+          'storage-rw',
+          'Storage upload & delete (portfolio/_healthcheck/)',
+          false,
+          `[${err?.code || 'error'}] ${err?.message || 'Storage test failed'}`
+        );
+      }
+    }
+
+    setRunningChecks(false);
+  }, []);
 
   const unreadCount = useMemo(
     () => messages.filter((m) => m.read !== true && m.status !== 'read').length,
@@ -1594,6 +1742,7 @@ export default function Admin() {
     { id: 'seo', Icon: Globe, label: 'Footer & SEO', dirty: tab === 'seo' && isContentDirty },
     { id: 'theme', Icon: Palette, label: 'Theme', dirty: isThemeDirty },
     { id: 'messages', Icon: Mail, label: 'Messages', badge: unreadCount },
+    { id: 'diagnostics', Icon: ShieldCheck, label: 'System check', dirty: false },
   ];
 
   const activeTabMeta = navTabs.find((t) => t.id === tab);
@@ -1714,6 +1863,17 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, availabilityText: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Hero top kicker when toggled on</small>
+                  </label>
+                  <label>
+                    Location (optional)
+                    <input
+                      value={profile.location || ''}
+                      placeholder="e.g. Bengaluru, India"
+                      onChange={(e) => setProfile({ ...profile, location: e.target.value })}
+                      disabled={busyAction}
+                    />
+                    <small className="field-hint">Shown in: Hero top kicker (hidden when empty)</small>
                   </label>
                   <label>
                     Background outline word
@@ -1722,6 +1882,7 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, outlineWord: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Hero background behind portrait</small>
                   </label>
                   <label>
                     Display name *
@@ -1731,6 +1892,7 @@ export default function Admin() {
                       onChange={(e) => setProfile({ ...profile, name: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Large Hero heading behind portrait</small>
                   </label>
                   <label>
                     Professional role *
@@ -1740,6 +1902,7 @@ export default function Admin() {
                       onChange={(e) => setProfile({ ...profile, role: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Hero typing headline (first item)</small>
                   </label>
                   <label>
                     Eyebrow text (above role)
@@ -1748,6 +1911,7 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, heroEyebrowPrefix: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Hero eyebrow above typed role</small>
                   </label>
                   <label>
                     Scroll cue text
@@ -1756,6 +1920,7 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, scrollCueText: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Hero bottom-right scroll link (desktop)</small>
                   </label>
                   <label>
                     Floating tag (top right)
@@ -1764,14 +1929,16 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, floatTagTop: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Hero floating badge top-right</small>
                   </label>
                   <label>
-                    Floating tag (bottom left)
+                    Floating tag (bottom right)
                     <input
                       value={content.floatTagBottom}
                       onChange={(e) => setContent({ ...content, floatTagBottom: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Hero floating badge bottom-right</small>
                   </label>
                   <label>
                     Primary CTA label
@@ -1780,6 +1947,7 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, heroPrimaryCta: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Hero primary yellow button (#projects)</small>
                   </label>
                   <label>
                     Secondary CTA label
@@ -1788,6 +1956,7 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, heroSecondaryCta: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Hero secondary link (#contact)</small>
                   </label>
                 </div>
 
@@ -1861,6 +2030,48 @@ export default function Admin() {
                   )}
                 </div>
 
+                <div className="sub-card form-grid-3">
+                  <label>
+                    Typing speed (ms / char)
+                    <input
+                      type="number"
+                      min="15"
+                      max="300"
+                      value={content.heroTypingSpeed ?? 65}
+                      onChange={(e) =>
+                        setContent({ ...content, heroTypingSpeed: e.target.value })
+                      }
+                      disabled={busyAction}
+                    />
+                  </label>
+                  <label>
+                    Delete speed (ms / char)
+                    <input
+                      type="number"
+                      min="10"
+                      max="200"
+                      value={content.heroDeleteSpeed ?? 35}
+                      onChange={(e) =>
+                        setContent({ ...content, heroDeleteSpeed: e.target.value })
+                      }
+                      disabled={busyAction}
+                    />
+                  </label>
+                  <label>
+                    Pause between items (ms)
+                    <input
+                      type="number"
+                      min="300"
+                      max="8000"
+                      value={content.heroTypingPause ?? 1500}
+                      onChange={(e) =>
+                        setContent({ ...content, heroTypingPause: e.target.value })
+                      }
+                      disabled={busyAction}
+                    />
+                  </label>
+                </div>
+
                 <label>
                   Hero introduction
                   <textarea
@@ -1881,7 +2092,7 @@ export default function Admin() {
                         setPhotoPreviewError(false);
                         setProfile({ ...profile, photoUrl: e.target.value });
                       }}
-                      disabled={busyAction || photoUploadPct !== null}
+                      disabled={busyAction || uploadSlots.portrait?.pct != null}
                     />
                   </label>
 
@@ -1893,16 +2104,17 @@ export default function Admin() {
                       type="file"
                       accept="image/*"
                       onChange={handleProfilePhotoUpload}
-                      disabled={busyAction || photoUploadPct !== null}
+                      disabled={busyAction || uploadSlots.portrait?.pct != null}
                     />
                   </label>
 
-                  {photoUploadPct !== null && (
-                    <div className="upload-progress">
-                      <div className="upload-progress-bar" style={{ width: `${photoUploadPct}%` }} />
-                      <span>Uploading portrait… {photoUploadPct}%</span>
-                    </div>
-                  )}
+                  <UploadSlotFeedback
+                    slot={uploadSlots.portrait}
+                    label="Uploading portrait…"
+                    onCancel={() => cancelUploadSlot('portrait')}
+                    onRetry={() => retryUploadSlot('portrait')}
+                    onDismissError={() => dismissUploadError('portrait')}
+                  />
 
                   <div className="preview-row">
                     <img
@@ -1939,7 +2151,7 @@ export default function Admin() {
                   <button
                     className="button button-light"
                     type="submit"
-                    disabled={busyAction || photoUploadPct !== null}
+                    disabled={busyAction || uploadSlots.portrait?.pct != null}
                   >
                     <Save size={16} /> {busyAction ? 'Saving…' : 'Save hero'}
                   </button>
@@ -1978,6 +2190,7 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, aboutLabel: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: About left rail</small>
                   </label>
                   <label>
                     Link text
@@ -1986,6 +2199,7 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, aboutLinkText: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: About bottom link (#contact)</small>
                   </label>
                   <label>
                     Heading (plain part)
@@ -1994,6 +2208,7 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, aboutHeading: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: About main heading</small>
                   </label>
                   <label>
                     Heading highlight (optional)
@@ -2002,6 +2217,7 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, aboutHeadingAccent: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: About accented heading suffix</small>
                   </label>
                 </div>
 
@@ -2099,16 +2315,42 @@ export default function Admin() {
                       onChange={(e) => setNewSkill({ ...newSkill, tag: e.target.value })}
                       disabled={busyAction}
                     />
-                    <input
-                      placeholder="Icon / badge (optional)"
-                      value={newSkill.icon}
-                      onChange={(e) => setNewSkill({ ...newSkill, icon: e.target.value })}
-                      disabled={busyAction}
-                    />
+                    <div className="skill-icon-field">
+                      <input
+                        placeholder="Icon emoji or URL"
+                        value={newSkill.icon}
+                        onChange={(e) => setNewSkill({ ...newSkill, icon: e.target.value })}
+                        disabled={busyAction || uploadSlots.skillAdd?.pct != null}
+                      />
+                      <label className="file-upload-label file-upload-compact" title="Upload skill icon">
+                        <span>
+                          <Upload size={14} /> Icon
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handleSkillIconUpload('add', e)}
+                          disabled={busyAction || uploadSlots.skillAdd?.pct != null}
+                        />
+                      </label>
+                    </div>
                     <button className="button button-light" type="submit" disabled={busyAction}>
                       <Plus size={16} /> Add
                     </button>
                   </div>
+                  <UploadSlotFeedback
+                    slot={uploadSlots.skillAdd}
+                    label="Uploading skill icon…"
+                    onCancel={() => cancelUploadSlot('skillAdd')}
+                    onRetry={() => retryUploadSlot('skillAdd')}
+                    onDismissError={() => dismissUploadError('skillAdd')}
+                  />
+                  {isAssetUrl(newSkill.icon) && (
+                    <div className="skill-icon-preview">
+                      <img src={newSkill.icon} alt="Skill icon preview" className="skill-icon-img" />
+                      <small>Uploaded icon ready</small>
+                    </div>
+                  )}
                   <textarea
                     rows="2"
                     placeholder="Short description shown when this skill card is active or hovered"
@@ -2164,14 +2406,27 @@ export default function Admin() {
                                 placeholder="Category / tag"
                                 disabled={busyAction}
                               />
-                              <input
-                                value={editingSkillDraft.icon}
-                                onChange={(e) =>
-                                  setEditingSkillDraft({ ...editingSkillDraft, icon: e.target.value })
-                                }
-                                placeholder="Icon"
-                                disabled={busyAction}
-                              />
+                              <div className="skill-icon-field">
+                                <input
+                                  value={editingSkillDraft.icon}
+                                  onChange={(e) =>
+                                    setEditingSkillDraft({ ...editingSkillDraft, icon: e.target.value })
+                                  }
+                                  placeholder="Icon emoji or URL"
+                                  disabled={busyAction || uploadSlots.skillEdit?.pct != null}
+                                />
+                                <label className="file-upload-label file-upload-compact" title="Upload skill icon">
+                                  <span>
+                                    <Upload size={14} /> Icon
+                                  </span>
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    onChange={(e) => handleSkillIconUpload('edit', e)}
+                                    disabled={busyAction || uploadSlots.skillEdit?.pct != null}
+                                  />
+                                </label>
+                              </div>
                               <div className="row-actions">
                                 <button type="button" onClick={() => saveEditedSkill(s.id)} disabled={busyAction}>
                                   <Check size={15} />
@@ -2181,6 +2436,13 @@ export default function Admin() {
                                 </button>
                               </div>
                             </div>
+                            <UploadSlotFeedback
+                              slot={uploadSlots.skillEdit}
+                              label="Uploading skill icon…"
+                              onCancel={() => cancelUploadSlot('skillEdit')}
+                              onRetry={() => retryUploadSlot('skillEdit')}
+                              onDismissError={() => dismissUploadError('skillEdit')}
+                            />
                             <textarea
                               rows="2"
                               value={editingSkillDraft.description}
@@ -2200,7 +2462,12 @@ export default function Admin() {
                               <span className="skill-order-num">{String(idx + 1).padStart(2, '0')}</span>
                               <div>
                                 <b>
-                                  {s.icon ? `${s.icon} ` : ''}
+                                  {s.icon &&
+                                    (isAssetUrl(s.icon) ? (
+                                      <img src={s.icon} alt="" className="skill-icon-img skill-icon-inline" />
+                                    ) : (
+                                      `${s.icon} `
+                                    ))}
                                   {s.name}
                                 </b>
                                 {(s.tag || s.level || s.description) && (
@@ -2707,6 +2974,29 @@ export default function Admin() {
                       }
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Projects header</small>
+                  </label>
+                  <label>
+                    Live button label
+                    <input
+                      value={content.projectLiveLabel ?? 'Live Demo'}
+                      onChange={(e) =>
+                        setContent({ ...content, projectLiveLabel: e.target.value })
+                      }
+                      disabled={busyAction}
+                    />
+                    <small className="field-hint">Shown in: Project card Live URL button</small>
+                  </label>
+                  <label>
+                    GitHub button label
+                    <input
+                      value={content.projectGithubLabel ?? 'GitHub'}
+                      onChange={(e) =>
+                        setContent({ ...content, projectGithubLabel: e.target.value })
+                      }
+                      disabled={busyAction}
+                    />
+                    <small className="field-hint">Shown in: Project card GitHub button</small>
                   </label>
                   <label className="toggle-row span-2">
                     <span>Show Projects section with empty-state message when 0 projects are visible</span>
@@ -2798,7 +3088,7 @@ export default function Admin() {
                         setProjectDraft({ ...projectDraft, imageUrl: e.target.value });
                         setProjectErrors((prev) => ({ ...prev, imageUrl: undefined }));
                       }}
-                      disabled={busyAction || projectUploadPct !== null}
+                      disabled={busyAction || uploadSlots.project?.pct != null}
                       placeholder="https://..."
                     />
                     {projectErrors.imageUrl && (
@@ -2814,16 +3104,19 @@ export default function Admin() {
                       type="file"
                       accept="image/*"
                       onChange={handleProjectUpload}
-                      disabled={busyAction || projectUploadPct !== null}
+                      disabled={busyAction || uploadSlots.project?.pct != null}
                     />
                   </label>
 
-                  {projectUploadPct !== null && (
-                    <div className="upload-progress span-2">
-                      <div className="upload-progress-bar" style={{ width: `${projectUploadPct}%` }} />
-                      <span>Uploading cover image… {projectUploadPct}%</span>
-                    </div>
-                  )}
+                  <div className="span-2">
+                    <UploadSlotFeedback
+                      slot={uploadSlots.project}
+                      label="Uploading cover image…"
+                      onCancel={() => cancelUploadSlot('project')}
+                      onRetry={() => retryUploadSlot('project')}
+                      onDismissError={() => dismissUploadError('project')}
+                    />
+                  </div>
 
                   {projectDraft.imageUrl && (
                     <div className="project-preview-wrap span-2">
@@ -2867,7 +3160,7 @@ export default function Admin() {
                     <button
                       type="submit"
                       className="button button-light"
-                      disabled={busyAction || projectUploadPct !== null}
+                      disabled={busyAction || uploadSlots.project?.pct != null}
                     >
                       {projectDraft.id ? <Save size={16} /> : <Plus size={16} />}
                       {projectDraft.id ? 'Update project' : 'Add project'}
@@ -3071,6 +3364,29 @@ export default function Admin() {
                         onChange={(e) => setContent({ ...content, contactBlurb: e.target.value })}
                         disabled={busyAction}
                       />
+                      <small className="field-hint">Shown in: Contact section left column</small>
+                    </label>
+                    <label>
+                      Email button label
+                      <input
+                        value={content.contactEmailBtnText ?? 'Email me'}
+                        onChange={(e) =>
+                          setContent({ ...content, contactEmailBtnText: e.target.value })
+                        }
+                        disabled={busyAction}
+                      />
+                      <small className="field-hint">Shown in: Contact section Email button</small>
+                    </label>
+                    <label>
+                      Copy email button label
+                      <input
+                        value={content.contactCopyBtnText ?? 'Copy email'}
+                        onChange={(e) =>
+                          setContent({ ...content, contactCopyBtnText: e.target.value })
+                        }
+                        disabled={busyAction}
+                      />
+                      <small className="field-hint">Shown in: Contact section Copy button</small>
                     </label>
                     <label>
                       Name field label
@@ -3411,7 +3727,7 @@ export default function Admin() {
                         type="button"
                         className="button button-ghost danger-text"
                         onClick={() => saveBrandingDoc({ ...branding, logoUrl: '' }, 'Logo removed.')}
-                        disabled={busyAction || logoUploadPct !== null}
+                        disabled={busyAction || uploadSlots.logo?.pct != null}
                       >
                         <Trash2 size={14} /> Remove logo
                       </button>
@@ -3426,16 +3742,17 @@ export default function Admin() {
                       type="file"
                       accept="image/png,image/svg+xml,image/webp"
                       onChange={(e) => handleBrandingUpload('logo', e)}
-                      disabled={busyAction || logoUploadPct !== null}
+                      disabled={busyAction || uploadSlots.logo?.pct != null}
                     />
                   </label>
 
-                  {logoUploadPct !== null && (
-                    <div className="upload-progress">
-                      <div className="upload-progress-bar" style={{ width: `${logoUploadPct}%` }} />
-                      <span>Uploading logo… {logoUploadPct}%</span>
-                    </div>
-                  )}
+                  <UploadSlotFeedback
+                    slot={uploadSlots.logo}
+                    label="Uploading logo…"
+                    onCancel={() => cancelUploadSlot('logo')}
+                    onRetry={() => retryUploadSlot('logo')}
+                    onDismissError={() => dismissUploadError('logo')}
+                  />
 
                   <div className="branding-preview-box">
                     <div className="branding-preview-stage">
@@ -3468,7 +3785,7 @@ export default function Admin() {
                         onClick={() =>
                           saveBrandingDoc({ ...branding, faviconUrl: '' }, 'Custom favicon removed.')
                         }
-                        disabled={busyAction || faviconUploadPct !== null}
+                        disabled={busyAction || uploadSlots.favicon?.pct != null}
                       >
                         <Trash2 size={14} /> Remove favicon
                       </button>
@@ -3483,16 +3800,17 @@ export default function Admin() {
                       type="file"
                       accept="image/png,image/svg+xml,image/webp,image/x-icon,.ico"
                       onChange={(e) => handleBrandingUpload('favicon', e)}
-                      disabled={busyAction || faviconUploadPct !== null}
+                      disabled={busyAction || uploadSlots.favicon?.pct != null}
                     />
                   </label>
 
-                  {faviconUploadPct !== null && (
-                    <div className="upload-progress">
-                      <div className="upload-progress-bar" style={{ width: `${faviconUploadPct}%` }} />
-                      <span>Uploading favicon… {faviconUploadPct}%</span>
-                    </div>
-                  )}
+                  <UploadSlotFeedback
+                    slot={uploadSlots.favicon}
+                    label="Uploading favicon…"
+                    onCancel={() => cancelUploadSlot('favicon')}
+                    onRetry={() => retryUploadSlot('favicon')}
+                    onDismissError={() => dismissUploadError('favicon')}
+                  />
 
                   {(branding.faviconUrl || branding.logoUrl) && (
                     <div className="branding-preview-box">
@@ -3515,7 +3833,7 @@ export default function Admin() {
                   <button
                     className="button button-light"
                     type="submit"
-                    disabled={busyAction || logoUploadPct !== null || faviconUploadPct !== null}
+                    disabled={busyAction || uploadSlots.logo?.pct != null || uploadSlots.favicon?.pct != null}
                   >
                     <Save size={16} /> Save branding
                   </button>
@@ -3557,7 +3875,7 @@ export default function Admin() {
                         type="button"
                         className="button button-ghost danger-text"
                         onClick={requestDeleteResume}
-                        disabled={busyAction || resumeUploadPct !== null}
+                        disabled={busyAction || uploadSlots.resume?.pct != null}
                       >
                         <Trash2 size={14} /> Delete
                       </button>
@@ -3572,16 +3890,17 @@ export default function Admin() {
                       type="file"
                       accept="application/pdf,.pdf"
                       onChange={handleResumeUpload}
-                      disabled={busyAction || resumeUploadPct !== null}
+                      disabled={busyAction || uploadSlots.resume?.pct != null}
                     />
                   </label>
 
-                  {resumeUploadPct !== null && (
-                    <div className="upload-progress">
-                      <div className="upload-progress-bar" style={{ width: `${resumeUploadPct}%` }} />
-                      <span>Uploading resume… {resumeUploadPct}%</span>
-                    </div>
-                  )}
+                  <UploadSlotFeedback
+                    slot={uploadSlots.resume}
+                    label="Uploading resume…"
+                    onCancel={() => cancelUploadSlot('resume')}
+                    onRetry={() => retryUploadSlot('resume')}
+                    onDismissError={() => dismissUploadError('resume')}
+                  />
                 </div>
 
                 {resume.resumeUrl ? (
@@ -3634,6 +3953,18 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, brandMark: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Header & Footer when no logo image uploaded</small>
+                  </label>
+                  <label>
+                    Resume button label
+                    <input
+                      value={content.resumeButtonText ?? 'Resume'}
+                      onChange={(e) =>
+                        setContent({ ...content, resumeButtonText: e.target.value })
+                      }
+                      disabled={busyAction}
+                    />
+                    <small className="field-hint">Shown in: Header nav & Hero (when PDF uploaded)</small>
                   </label>
                   <label>
                     Header CTA button
@@ -3642,6 +3973,7 @@ export default function Admin() {
                       onChange={(e) => setContent({ ...content, navCtaText: e.target.value })}
                       disabled={busyAction}
                     />
+                    <small className="field-hint">Shown in: Header top-right button (#contact)</small>
                   </label>
                   <label>
                     Nav: About
@@ -3888,6 +4220,68 @@ export default function Admin() {
                         </article>
                       );
                     })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tab === 'diagnostics' && (
+              <div className="admin-panel admin-panel-wide">
+                <div className="panel-head">
+                  <div>
+                    <h2>System check</h2>
+                    <p>
+                      Verifies Firebase env vars, auth UID, <code>admins/{'{uid}'}</code>, Firestore
+                      read/write/delete, and Storage upload/delete (<code>portfolio/_healthcheck/</code>).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="button button-light"
+                    onClick={runSystemChecks}
+                    disabled={runningChecks}
+                  >
+                    {runningChecks ? (
+                      <>
+                        <Loader2 size={15} className="spin" /> Running checks…
+                      </>
+                    ) : (
+                      <>
+                        <RefreshCw size={15} /> Run system check
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {systemChecks.length === 0 && !runningChecks ? (
+                  <div className="admin-empty-state">
+                    <ShieldCheck size={24} />
+                    <p>Click "Run system check" to diagnose live Firestore, Storage, and env connectivity.</p>
+                  </div>
+                ) : (
+                  <div className="system-check-list">
+                    {systemChecks.map((item) => (
+                      <div
+                        key={item.key}
+                        className={`system-check-row ${item.status === 'pass' ? 'is-pass' : 'is-fail'}`}
+                      >
+                        <div className="system-check-main">
+                          <span className={`check-badge ${item.status}`}>
+                            {item.status === 'pass' ? (
+                              <>
+                                <CheckCircle2 size={14} /> PASS
+                              </>
+                            ) : (
+                              <>
+                                <XCircle size={14} /> FAIL
+                              </>
+                            )}
+                          </span>
+                          <strong>{item.label}</strong>
+                        </div>
+                        <code className="system-check-detail">{item.detail}</code>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>

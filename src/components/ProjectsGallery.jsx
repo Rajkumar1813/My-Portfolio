@@ -1,39 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
-import { motion, useMotionValueEvent, useScroll, useTransform } from 'framer-motion';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { motion, useMotionValueEvent, useReducedMotion, useScroll, useTransform } from 'framer-motion';
 import { ArrowUpRight, Github, Layers3 } from 'lucide-react';
 import { normalizeExternalUrl } from '../hooks/useSiteContent';
 
-function useGalleryMode() {
-  const [mode, setMode] = useState(() => {
-    if (typeof window === 'undefined') return 'desktop';
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return 'reduced';
-    if (window.matchMedia('(max-width: 768px)').matches) return 'mobile';
-    return 'desktop';
-  });
-
-  useEffect(() => {
-    const reducedMQ = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const mobileMQ = window.matchMedia('(max-width: 768px)');
-
-    const update = () => {
-      if (reducedMQ.matches) setMode('reduced');
-      else if (mobileMQ.matches) setMode('mobile');
-      else setMode('desktop');
-    };
-
-    update();
-    reducedMQ.addEventListener('change', update);
-    mobileMQ.addEventListener('change', update);
-    return () => {
-      reducedMQ.removeEventListener('change', update);
-      mobileMQ.removeEventListener('change', update);
-    };
-  }, []);
-
-  return mode;
-}
-
-function ProjectCardContent({ project, index, imageStyle }) {
+function ProjectCardContent({ project, index, imageStyle, liveLabel = 'Live Demo', githubLabel = 'GitHub' }) {
   const [imgBroken, setImgBroken] = useState(false);
 
   useEffect(() => {
@@ -90,7 +60,7 @@ function ProjectCardContent({ project, index, imageStyle }) {
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                Live Demo <ArrowUpRight size={14} />
+                {liveLabel} <ArrowUpRight size={14} />
               </a>
             )}
             {githubHref && (
@@ -100,7 +70,7 @@ function ProjectCardContent({ project, index, imageStyle }) {
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                <Github size={14} /> GitHub
+                <Github size={14} /> {githubLabel}
               </a>
             )}
           </div>
@@ -110,7 +80,7 @@ function ProjectCardContent({ project, index, imageStyle }) {
   );
 }
 
-function DesktopProjectCard({ project, index, total, scrollYProgress }) {
+function HorizontalProjectCard({ project, index, total, scrollYProgress, onSelect, liveLabel, githubLabel }) {
   const isSingle = total <= 1;
   const center = isSingle ? 0 : index / (total - 1);
   const step = isSingle ? 1 : 1 / (total - 1);
@@ -118,37 +88,44 @@ function DesktopProjectCard({ project, index, total, scrollYProgress }) {
   const scale = useTransform(
     scrollYProgress,
     [center - step, center, center + step],
-    isSingle ? [1, 1, 1] : [0.9, 1.03, 0.9]
+    isSingle ? [1, 1, 1] : [0.91, 1.02, 0.91]
   );
   const opacity = useTransform(
     scrollYProgress,
     [center - step, center, center + step],
-    isSingle ? [1, 1, 1] : [0.46, 1, 0.46]
+    isSingle ? [1, 1, 1] : [0.5, 1, 0.5]
   );
   const imageX = useTransform(
     scrollYProgress,
     [center - step, center, center + step],
-    isSingle ? ['0%', '0%', '0%'] : ['6%', '0%', '-6%']
+    isSingle ? ['0%', '0%', '0%'] : ['5%', '0%', '-5%']
   );
 
   return (
     <motion.article
       className="project-card project-card-horizontal"
       style={{ scale, opacity }}
+      onClick={(e) => {
+        if (e.target.closest('a, button')) return;
+        onSelect?.(index);
+      }}
     >
       <ProjectCardContent
         project={project}
         index={index}
-        imageStyle={{ x: imageX, scale: 1.12 }}
+        imageStyle={{ x: imageX, scale: 1.1 }}
+        liveLabel={liveLabel}
+        githubLabel={githubLabel}
       />
     </motion.article>
   );
 }
 
-function DesktopScrollGallery({ projects, content }) {
+function ScrollHorizontalGallery({ projects, content }) {
   const runwayRef = useRef(null);
   const viewportRef = useRef(null);
   const trackRef = useRef(null);
+  const touchStartRef = useRef(null);
 
   const [maxTranslate, setMaxTranslate] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -172,7 +149,7 @@ function DesktopScrollGallery({ projects, content }) {
       if (viewportRef.current) ro.observe(viewportRef.current);
       if (trackRef.current) ro.observe(trackRef.current);
     }
-    window.addEventListener('resize', measure);
+    window.addEventListener('resize', measure, { passive: true });
     return () => {
       ro?.disconnect();
       window.removeEventListener('resize', measure);
@@ -184,29 +161,70 @@ function DesktopScrollGallery({ projects, content }) {
       setActiveIndex(0);
       return;
     }
+    const clamped = Math.min(1, Math.max(0, latest));
     const next = Math.min(
       projects.length - 1,
-      Math.max(0, Math.round(latest * (projects.length - 1)))
+      Math.max(0, Math.round(clamped * (projects.length - 1)))
     );
     setActiveIndex((prev) => (prev === next ? prev : next));
   });
 
+  const scrollToProject = useCallback(
+    (targetIdx) => {
+      if (projects.length <= 1 || !runwayRef.current) return;
+      const clampedIdx = Math.min(projects.length - 1, Math.max(0, targetIdx));
+      const el = runwayRef.current;
+      const rect = el.getBoundingClientRect();
+      const runwayTop = rect.top + window.scrollY;
+      const scrollable = Math.max(1, el.offsetHeight - window.innerHeight);
+      const targetProgress = clampedIdx / (projects.length - 1);
+      window.scrollTo({
+        top: Math.max(0, runwayTop + targetProgress * scrollable),
+        behavior: 'smooth',
+      });
+    },
+    [projects.length]
+  );
+
+  const handleTouchStart = (e) => {
+    if (e.touches.length !== 1) return;
+    touchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+    };
+  };
+
+  const handleTouchEnd = (e) => {
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start || projects.length <= 1 || !e.changedTouches?.length) return;
+    const dx = e.changedTouches[0].clientX - start.x;
+    const dy = e.changedTouches[0].clientY - start.y;
+    if (Math.abs(dx) > 36 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+      scrollToProject(activeIndex + (dx < 0 ? 1 : -1));
+    }
+  };
+
   const x = useTransform(scrollYProgress, (p) => -p * maxTranslate);
   const effectiveTravel =
-    maxTranslate > 0 ? maxTranslate : Math.max(0, (projects.length - 1) * 520);
+    maxTranslate > 0 ? maxTranslate : Math.max(0, (projects.length - 1) * 320);
   const runwayStyle =
     projects.length > 1
-      ? { height: `calc(100vh + ${Math.round(effectiveTravel * 0.95)}px)` }
+      ? { height: `calc(100svh + ${Math.round(effectiveTravel * 0.95)}px)` }
       : undefined;
 
   return (
     <section
-      className="projects-section projects-desktop-section"
+      className={
+        projects.length === 1
+          ? 'section projects-section'
+          : 'projects-section projects-desktop-section'
+      }
       id="projects"
       ref={runwayRef}
       style={runwayStyle}
     >
-      <div className="projects-sticky">
+      <div className={projects.length === 1 ? 'projects-single-shell' : 'projects-sticky'}>
         <div className="projects-sticky-header">
           <div className="projects-header-left">
             {content.projectsLabel && (
@@ -237,110 +255,49 @@ function DesktopScrollGallery({ projects, content }) {
           </div>
         </div>
 
-        <div className="projects-viewport" ref={viewportRef}>
+        <div
+          className="projects-viewport"
+          ref={viewportRef}
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+        >
           <motion.div
             className={`projects-track ${projects.length === 1 ? 'is-single' : ''}`}
             ref={trackRef}
-            style={{ x }}
+            style={{ x: projects.length === 1 ? 0 : x }}
           >
             {projects.map((p, i) => (
-              <DesktopProjectCard
+              <HorizontalProjectCard
                 key={p.id}
                 project={p}
                 index={i}
                 total={projects.length}
                 scrollYProgress={scrollYProgress}
+                onSelect={scrollToProject}
+                liveLabel={content.projectLiveLabel || 'Live Demo'}
+                githubLabel={content.projectGithubLabel || 'GitHub'}
               />
             ))}
           </motion.div>
         </div>
-      </div>
-    </section>
-  );
-}
 
-function MobileSwipeGallery({ projects, content }) {
-  const scrollerRef = useRef(null);
-  const [activeIndex, setActiveIndex] = useState(0);
-
-  const handleScroll = () => {
-    const el = scrollerRef.current;
-    if (!el || projects.length <= 1) return;
-    const maxScroll = el.scrollWidth - el.clientWidth;
-    if (maxScroll <= 0) return;
-    const ratio = el.scrollLeft / maxScroll;
-    const idx = Math.min(
-      projects.length - 1,
-      Math.max(0, Math.round(ratio * (projects.length - 1)))
-    );
-    setActiveIndex(idx);
-  };
-
-  const scrollToCard = (idx) => {
-    const el = scrollerRef.current;
-    if (!el) return;
-    const card = el.children[idx];
-    if (card) {
-      card.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
-    }
-  };
-
-  return (
-    <section className="section projects-section" id="projects">
-      <div className="section-grid">
-        <div className="section-rail">
-          {content.projectsLabel && (
-            <span className="section-label">{content.projectsLabel}</span>
-          )}
-        </div>
-        <div className="section-body">
-          <div className="section-heading">
-            <h2>
-              {content.projectsHeading}
-              {content.projectsHeadingAccent && (
-                <span className="heading-accent"> {content.projectsHeadingAccent}</span>
-              )}
-            </h2>
-            {content.projectsSubtext && <p>{content.projectsSubtext}</p>}
+        {projects.length > 1 && (
+          <div className="projects-gallery-footer">
+            <div className="projects-dots" role="tablist" aria-label="Projects pagination">
+              {projects.map((p, i) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={i === activeIndex}
+                  aria-label={`View project ${i + 1}: ${p.title || 'Project'}`}
+                  className={i === activeIndex ? 'active' : ''}
+                  onClick={() => scrollToProject(i)}
+                />
+              ))}
+            </div>
           </div>
-
-          <div
-            className={`projects-mobile-carousel ${projects.length === 1 ? 'is-single' : ''}`}
-            ref={scrollerRef}
-            onScroll={handleScroll}
-          >
-            {projects.map((p, i) => (
-              <article
-                className={`project-card project-card-snap ${i === activeIndex ? 'is-active' : ''}`}
-                key={p.id}
-              >
-                <ProjectCardContent project={p} index={i} />
-              </article>
-            ))}
-          </div>
-
-          <div className="projects-mobile-footer">
-            <span className="projects-counter">
-              {String(activeIndex + 1).padStart(2, '0')} /{' '}
-              {String(projects.length).padStart(2, '0')}
-            </span>
-            {projects.length > 1 && (
-              <div className="projects-dots" role="tablist" aria-label="Projects pagination">
-                {projects.map((p, i) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={i === activeIndex}
-                    aria-label={`View project ${i + 1}`}
-                    className={i === activeIndex ? 'active' : ''}
-                    onClick={() => scrollToCard(i)}
-                  />
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
+        )}
       </div>
     </section>
   );
@@ -370,7 +327,12 @@ function StaticProjectsGrid({ projects, content }) {
             <div className="projects-grid">
               {projects.map((p, i) => (
                 <article className="project-card" key={p.id}>
-                  <ProjectCardContent project={p} index={i} />
+                  <ProjectCardContent
+                    project={p}
+                    index={i}
+                    liveLabel={content.projectLiveLabel || 'Live Demo'}
+                    githubLabel={content.projectGithubLabel || 'GitHub'}
+                  />
                 </article>
               ))}
             </div>
@@ -387,15 +349,11 @@ function StaticProjectsGrid({ projects, content }) {
 }
 
 export default function ProjectsGallery({ projects, content }) {
-  const mode = useGalleryMode();
+  const prefersReducedMotion = useReducedMotion();
 
-  if (projects.length === 0 || mode === 'reduced') {
+  if (projects.length === 0 || prefersReducedMotion) {
     return <StaticProjectsGrid projects={projects} content={content} />;
   }
 
-  if (mode === 'mobile') {
-    return <MobileSwipeGallery projects={projects} content={content} />;
-  }
-
-  return <DesktopScrollGallery projects={projects} content={content} />;
+  return <ScrollHorizontalGallery projects={projects} content={content} />;
 }

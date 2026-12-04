@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { collection, doc, getDoc, getDocs, onSnapshot, query, where } from 'firebase/firestore';
 import { db, firebaseReady } from '../lib/firebase';
 
 export const SYNC_CHANNEL = 'rajkumar-portfolio-sync';
@@ -12,6 +12,7 @@ export const DEFAULT_PROFILE = {
   name: 'Rajkumar',
   role: '',
   roles: [],
+  location: '',
   intro: '',
   about: '',
   photoUrl: '',
@@ -44,6 +45,7 @@ export const DEFAULT_CONTENT = {
   navProjects: 'Work',
   navContact: 'Contact',
   navCtaText: 'Contact',
+  resumeButtonText: 'Resume',
 
   // Hero
   availabilityEnabled: false,
@@ -52,6 +54,9 @@ export const DEFAULT_CONTENT = {
   heroEyebrowPrefix: '',
   heroPrimaryCta: 'See work',
   heroSecondaryCta: 'Write to me',
+  heroTypingSpeed: 65,
+  heroDeleteSpeed: 35,
+  heroTypingPause: 1500,
   scrollCueText: 'Scroll',
   floatTagTop: '',
   floatTagBottom: '',
@@ -86,6 +91,8 @@ export const DEFAULT_CONTENT = {
   projectsHeading: 'Selected projects',
   projectsHeadingAccent: '',
   projectsSubtext: '',
+  projectLiveLabel: 'Live Demo',
+  projectGithubLabel: 'GitHub',
   showProjectsWhenEmpty: false,
   projectsEmptyTitle: 'Projects',
   projectsEmptyText: '',
@@ -95,6 +102,8 @@ export const DEFAULT_CONTENT = {
   contactHeading: 'Contact',
   contactHeadingAccent: '',
   contactBlurb: '',
+  contactEmailBtnText: 'Email me',
+  contactCopyBtnText: 'Copy email',
   socialLinks: [],
   contactFormNameLabel: 'Name',
   contactFormNamePlaceholder: 'Your name',
@@ -106,7 +115,7 @@ export const DEFAULT_CONTENT = {
   contactFormMessagePlaceholder: 'Write your message...',
   contactFormSubmitText: 'Send',
   contactFormSendingText: 'Sending...',
-  contactFormSuccessText: 'Sent. I will reply soon.',
+  contactFormSuccessText: 'Message sent',
   contactFormErrorText: 'Could not send right now. Try again shortly.',
 
   // Footer, Loader & SEO
@@ -185,7 +194,6 @@ export function applyBrandingMetadata(branding = DEFAULT_BRANDING) {
   if (typeof document === 'undefined') return;
   const iconHref = (branding?.faviconUrl || branding?.logoUrl || '').trim();
 
-  // Preload logo image early to avoid visual flash
   if (branding?.logoUrl?.trim()) {
     const img = new Image();
     img.src = branding.logoUrl.trim();
@@ -254,6 +262,24 @@ function resolveSocialLinks(rawContent) {
   return migrated;
 }
 
+function normalizeProfile(rawProfile = {}) {
+  return {
+    ...DEFAULT_PROFILE,
+    ...rawProfile,
+    roles: Array.isArray(rawProfile.roles)
+      ? rawProfile.roles.map((r) => String(r || '').trim()).filter(Boolean)
+      : [],
+  };
+}
+
+function normalizeContent(rawContent = {}) {
+  return {
+    ...DEFAULT_CONTENT,
+    ...rawContent,
+    socialLinks: resolveSocialLinks(rawContent),
+  };
+}
+
 function sortByOrder(docs) {
   return docs
     .map((d) => ({ id: d.id, ...d.data() }))
@@ -267,10 +293,6 @@ async function fetchProjectsSafely(includeHidden) {
     return includeHidden ? items : items.filter((p) => p.visible !== false);
   } catch (err) {
     if (err?.code === 'permission-denied' && !includeHidden) {
-      console.error(
-        '[useSiteContent] Permission denied reading all projects; falling back to visible == true query. Deploy updated firestore.rules.',
-        err
-      );
       const filteredSnap = await getDocs(
         query(collection(db, 'projects'), where('visible', '==', true))
       );
@@ -287,9 +309,9 @@ export function useSiteContent({
 } = {}) {
   const initialCache = !includeHidden && firebaseReady ? readPublicCache() : null;
 
-  const [profile, setProfile] = useState(() => initialCache?.profile || DEFAULT_PROFILE);
+  const [profile, setProfile] = useState(() => normalizeProfile(initialCache?.profile));
   const [theme, setTheme] = useState(() => initialCache?.theme || DEFAULT_THEME);
-  const [content, setContent] = useState(() => initialCache?.content || DEFAULT_CONTENT);
+  const [content, setContent] = useState(() => normalizeContent(initialCache?.content));
   const [branding, setBranding] = useState(() => initialCache?.branding || DEFAULT_BRANDING);
   const [resume, setResume] = useState(() => initialCache?.resume || DEFAULT_RESUME);
   const [contactEmail, setContactEmail] = useState(() => initialCache?.contactEmail || '');
@@ -308,6 +330,25 @@ export function useSiteContent({
   const [ready, setReady] = useState(() => Boolean(!firebaseReady || initialCache));
   const [loading, setLoading] = useState(() => Boolean(firebaseReady && enabled && !initialCache));
   const [error, setError] = useState(null);
+
+  const latestRef = useRef({
+    profile: normalizeProfile(initialCache?.profile),
+    theme: initialCache?.theme || DEFAULT_THEME,
+    content: normalizeContent(initialCache?.content),
+    branding: initialCache?.branding || DEFAULT_BRANDING,
+    resume: initialCache?.resume || DEFAULT_RESUME,
+    contactEmail: initialCache?.contactEmail || '',
+    projects: initialCache?.projects || [],
+    skills: initialCache?.skills || [],
+    experience: initialCache?.experience || [],
+    services: initialCache?.services || [],
+  });
+
+  const flushPublicCache = useCallback(() => {
+    if (!includeHidden) {
+      writePublicCache({ ...latestRef.current });
+    }
+  }, [includeHidden]);
 
   const reload = useCallback(
     async ({ silent = false } = {}) => {
@@ -345,23 +386,11 @@ export function useSiteContent({
           getDocs(collection(db, 'services')),
         ]);
 
-        const rawProfile = profileSnap.exists() ? profileSnap.data() : {};
-        const nextProfile = {
-          ...DEFAULT_PROFILE,
-          ...rawProfile,
-          roles: Array.isArray(rawProfile.roles)
-            ? rawProfile.roles.map((r) => String(r || '').trim()).filter(Boolean)
-            : [],
-        };
+        const nextProfile = normalizeProfile(profileSnap.exists() ? profileSnap.data() : {});
         const nextTheme = themeSnap.exists()
           ? { ...DEFAULT_THEME, ...themeSnap.data() }
           : DEFAULT_THEME;
-        const rawContent = contentSnap.exists() ? contentSnap.data() : {};
-        const nextContent = {
-          ...DEFAULT_CONTENT,
-          ...rawContent,
-          socialLinks: resolveSocialLinks(rawContent),
-        };
+        const nextContent = normalizeContent(contentSnap.exists() ? contentSnap.data() : {});
         const nextBranding = brandingSnap.exists()
           ? { ...DEFAULT_BRANDING, ...brandingSnap.data() }
           : DEFAULT_BRANDING;
@@ -371,10 +400,22 @@ export function useSiteContent({
         const nextContactEmail = contactSnap.exists()
           ? String(contactSnap.data()?.email || '').trim()
           : '';
-
         const nextSkills = sortByOrder(skillsSnap.docs).filter((s) => s.name);
         const nextExperience = sortByOrder(experienceSnap.docs);
         const nextServices = sortByOrder(servicesSnap.docs);
+
+        latestRef.current = {
+          profile: nextProfile,
+          theme: nextTheme,
+          content: nextContent,
+          branding: nextBranding,
+          resume: nextResume,
+          contactEmail: nextContactEmail,
+          projects: loadedProjects,
+          skills: nextSkills,
+          experience: nextExperience,
+          services: nextServices,
+        };
 
         setProfile(nextProfile);
         setTheme(nextTheme);
@@ -395,33 +436,11 @@ export function useSiteContent({
           contact: contactSnap.exists(),
         });
 
-        if (!includeHidden) {
-          writePublicCache({
-            profile: nextProfile,
-            theme: nextTheme,
-            content: nextContent,
-            branding: nextBranding,
-            resume: nextResume,
-            contactEmail: nextContactEmail,
-            projects: loadedProjects,
-            skills: nextSkills,
-            experience: nextExperience,
-            services: nextServices,
-          });
-        }
-
+        flushPublicCache();
         setReady(true);
+
         return {
-          profile: nextProfile,
-          theme: nextTheme,
-          content: nextContent,
-          branding: nextBranding,
-          resume: nextResume,
-          contactEmail: nextContactEmail,
-          projects: loadedProjects,
-          skills: nextSkills,
-          experience: nextExperience,
-          services: nextServices,
+          ...latestRef.current,
           exists: {
             profile: profileSnap.exists(),
             theme: themeSnap.exists(),
@@ -432,11 +451,7 @@ export function useSiteContent({
           },
         };
       } catch (err) {
-        if (err?.code === 'permission-denied') {
-          console.error('[useSiteContent] Firestore permission-denied:', err.message);
-        } else {
-          console.error('[useSiteContent] Failed to load Firestore content:', err);
-        }
+        console.error('[useSiteContent] Failed to load Firestore content:', err);
         setError(err);
         setReady(true);
         return null;
@@ -444,13 +459,198 @@ export function useSiteContent({
         setLoading(false);
       }
     },
-    [enabled, includeHidden]
+    [enabled, includeHidden, flushPublicCache]
   );
 
+  // Real-time onSnapshot subscriptions shared by Portfolio and Admin
   useEffect(() => {
-    reload({ silent: Boolean(initialCache) });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reload]);
+    if (!firebaseReady || !enabled || !db) {
+      setReady(true);
+      setLoading(false);
+      return undefined;
+    }
+
+    const totalSources = 10;
+    const settled = new Set();
+    const markSettled = (key) => {
+      settled.add(key);
+      if (settled.size >= totalSources) {
+        setReady(true);
+        setLoading(false);
+      }
+    };
+
+    const handleSnapErr = (key, err) => {
+      console.error(`[useSiteContent:onSnapshot:${key}]`, err?.code, err?.message, err);
+      setError((prev) => prev || err);
+      markSettled(key);
+    };
+
+    const unsubs = [];
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'profile', 'main'),
+        (snap) => {
+          const next = normalizeProfile(snap.exists() ? snap.data() : {});
+          latestRef.current.profile = next;
+          setProfile(next);
+          setExistsFlags((f) => ({ ...f, profile: snap.exists() }));
+          flushPublicCache();
+          markSettled('profile');
+        },
+        (err) => handleSnapErr('profile', err)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'siteSettings', 'theme'),
+        (snap) => {
+          const next = snap.exists() ? { ...DEFAULT_THEME, ...snap.data() } : DEFAULT_THEME;
+          latestRef.current.theme = next;
+          setTheme(next);
+          setExistsFlags((f) => ({ ...f, theme: snap.exists() }));
+          flushPublicCache();
+          markSettled('theme');
+        },
+        (err) => handleSnapErr('theme', err)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'siteSettings', 'content'),
+        (snap) => {
+          const next = normalizeContent(snap.exists() ? snap.data() : {});
+          latestRef.current.content = next;
+          setContent(next);
+          setExistsFlags((f) => ({ ...f, content: snap.exists() }));
+          flushPublicCache();
+          markSettled('content');
+        },
+        (err) => handleSnapErr('content', err)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'siteSettings', 'branding'),
+        (snap) => {
+          const next = snap.exists() ? { ...DEFAULT_BRANDING, ...snap.data() } : DEFAULT_BRANDING;
+          latestRef.current.branding = next;
+          setBranding(next);
+          setExistsFlags((f) => ({ ...f, branding: snap.exists() }));
+          flushPublicCache();
+          markSettled('branding');
+        },
+        (err) => handleSnapErr('branding', err)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'siteSettings', 'resume'),
+        (snap) => {
+          const next = snap.exists() ? { ...DEFAULT_RESUME, ...snap.data() } : DEFAULT_RESUME;
+          latestRef.current.resume = next;
+          setResume(next);
+          setExistsFlags((f) => ({ ...f, resume: snap.exists() }));
+          flushPublicCache();
+          markSettled('resume');
+        },
+        (err) => handleSnapErr('resume', err)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'siteSettings', 'contact'),
+        (snap) => {
+          const next = snap.exists() ? String(snap.data()?.email || '').trim() : '';
+          latestRef.current.contactEmail = next;
+          setContactEmail(next);
+          setExistsFlags((f) => ({ ...f, contact: snap.exists() }));
+          flushPublicCache();
+          markSettled('contact');
+        },
+        (err) => handleSnapErr('contact', err)
+      )
+    );
+
+    let fallbackProjUnsub = null;
+    const subscribeProjects = (useVisibleQuery) => {
+      const target = useVisibleQuery
+        ? query(collection(db, 'projects'), where('visible', '==', true))
+        : collection(db, 'projects');
+      return onSnapshot(
+        target,
+        (snap) => {
+          const all = sortByOrder(snap.docs);
+          const next = includeHidden ? all : all.filter((p) => p.visible !== false);
+          latestRef.current.projects = next;
+          setProjects(next);
+          flushPublicCache();
+          markSettled('projects');
+        },
+        (err) => {
+          if (!useVisibleQuery && !includeHidden && err?.code === 'permission-denied') {
+            fallbackProjUnsub = subscribeProjects(true);
+            return;
+          }
+          handleSnapErr('projects', err);
+        }
+      );
+    };
+    unsubs.push(subscribeProjects(false));
+
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'skills'),
+        (snap) => {
+          const next = sortByOrder(snap.docs).filter((s) => s.name);
+          latestRef.current.skills = next;
+          setSkills(next);
+          flushPublicCache();
+          markSettled('skills');
+        },
+        (err) => handleSnapErr('skills', err)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'experience'),
+        (snap) => {
+          const next = sortByOrder(snap.docs);
+          latestRef.current.experience = next;
+          setExperience(next);
+          flushPublicCache();
+          markSettled('experience');
+        },
+        (err) => handleSnapErr('experience', err)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'services'),
+        (snap) => {
+          const next = sortByOrder(snap.docs);
+          latestRef.current.services = next;
+          setServices(next);
+          flushPublicCache();
+          markSettled('services');
+        },
+        (err) => handleSnapErr('services', err)
+      )
+    );
+
+    return () => {
+      unsubs.forEach((fn) => fn?.());
+      fallbackProjUnsub?.();
+    };
+  }, [enabled, includeHidden, flushPublicCache]);
 
   useEffect(() => {
     applyThemeVariables(theme);
@@ -465,7 +665,7 @@ export function useSiteContent({
   }, [content, applySeo, ready]);
 
   useEffect(() => {
-    if (!enabled || includeHidden) return;
+    if (!enabled || includeHidden) return undefined;
     let channel = null;
     if (typeof BroadcastChannel !== 'undefined') {
       channel = new BroadcastChannel(SYNC_CHANNEL);
